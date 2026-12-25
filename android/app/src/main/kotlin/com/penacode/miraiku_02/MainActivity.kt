@@ -1,4 +1,4 @@
-package com.penacode.miraiku
+package com.penacode.miraiku_02
 
 import android.os.Bundle
 import androidx.core.view.WindowCompat

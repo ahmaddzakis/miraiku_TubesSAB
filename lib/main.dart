@@ -32,7 +32,7 @@ final GlobalKey<NavigatorState> navigatorKey = GlobalKey<NavigatorState>();
 
 void main() async {
   final WidgetsBinding widgetsBinding =
-      WidgetsFlutterBinding.ensureInitialized();
+      WidgetsBindingBindingHelper.ensureInitialized();
   FlutterNativeSplash.preserve(widgetsBinding: widgetsBinding);
 
   // Lock orientation to Portrait only on mobile phones (allow desktop/tablet flexibility)
@@ -56,23 +56,14 @@ void main() async {
     // 2. INITIALIZE GLOBAL SETTINGS (Theme & Language) - FORCE AWAIT
     await SettingsController.instance.init();
 
+    // 3. INITIALIZE NOTIFICATION SERVICE BEFORE GAMEMANAGER
+    final notificationService = NotificationService();
+    await notificationService.init();
+
     await GameManager.init();
 
     // 🌐 START OFFLINE SYNC LISTENER
     LocalRepository.startSyncListener();
-
-    // 3. INITIALIZE NOTIFICATION SERVICE
-    final notificationService = NotificationService();
-    await notificationService.init();
-    await notificationService.requestPermissions();
-
-    final prefs = await SharedPreferences.getInstance();
-    final isReminderOn = prefs.getBool('is_daily_reminder_on') ?? false;
-    if (isReminderOn) {
-      await notificationService.scheduleDailyStudyReminder(
-        globalLanguage.value,
-      );
-    }
   } catch (e) {
     debugPrint("Startup Error: $e");
   } finally {
@@ -82,8 +73,74 @@ void main() async {
   runApp(const MIRAIkuApp());
 }
 
-class MIRAIkuApp extends StatelessWidget {
+class WidgetsBindingBindingHelper {
+  static WidgetsBinding ensureInitialized() =>
+      WidgetsFlutterBinding.ensureInitialized();
+}
+
+class MIRAIkuApp extends StatefulWidget {
   const MIRAIkuApp({super.key});
+
+  @override
+  State<MIRAIkuApp> createState() => _MIRAIkuAppState();
+}
+
+class _MIRAIkuAppState extends State<MIRAIkuApp> with WidgetsBindingObserver {
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _requestAndSyncStartupNotifications();
+    });
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      _syncNotificationsOnResume();
+    }
+  }
+
+  Future<void> _syncNotificationsOnResume() async {
+    final notificationService = NotificationService();
+    final bool granted = await notificationService.checkPermissionStatus();
+    final prefs = await SharedPreferences.getInstance();
+    if (!granted) {
+      if (prefs.getBool('is_daily_reminder_on') == true) {
+        await prefs.setBool('is_daily_reminder_on', false);
+      }
+      return;
+    }
+
+    await notificationService.rescheduleRandomStudyReminders(
+      globalLanguage.value,
+    );
+  }
+
+  Future<void> _requestAndSyncStartupNotifications() async {
+    final notificationService = NotificationService();
+    final bool granted = await notificationService.requestPermissions();
+    if (!granted) return;
+
+    final prefs = await SharedPreferences.getInstance();
+    final bool isReminderOn = prefs.getBool('is_daily_reminder_on') ?? false;
+    if (isReminderOn) {
+      await notificationService.scheduleDailyStudyReminder(
+        globalLanguage.value,
+      );
+    } else {
+      await notificationService.rescheduleRandomStudyReminders(
+        globalLanguage.value,
+      );
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -165,12 +222,38 @@ class MainNavigationScreen extends StatefulWidget {
 class _MainNavigationScreenState extends State<MainNavigationScreen> {
   int _selectedIndex = 0;
   bool _isUnit1Completed = false;
+  int _lastHandledLearnRequest = 0;
   late List<Widget> _screens;
 
   @override
   void initState() {
     super.initState();
     _initScreens();
+    _lastHandledLearnRequest = NotificationService().openLearnTabRequests.value;
+    NotificationService().openLearnTabRequests.addListener(
+          _handleOpenLearnTabRequest,
+        );
+  }
+
+  @override
+  void dispose() {
+    NotificationService().openLearnTabRequests.removeListener(
+          _handleOpenLearnTabRequest,
+        );
+    super.dispose();
+  }
+
+  void _handleOpenLearnTabRequest() {
+    final int currentRequest = NotificationService().openLearnTabRequests.value;
+    if (currentRequest == _lastHandledLearnRequest) return;
+    _lastHandledLearnRequest = currentRequest;
+    if (!mounted) return;
+    Navigator.of(context).popUntil((route) => route.isFirst);
+    if (_selectedIndex != 0) {
+      setState(() {
+        _selectedIndex = 0;
+      });
+    }
   }
 
   void _initScreens() {

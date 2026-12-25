@@ -1,12 +1,11 @@
 import 'package:flutter/material.dart';
-import 'package:signature/signature.dart';
 import '../../core/game_manager.dart';
 import '../../core/theme/app_colors.dart';
 import '../../core/theme/app_shadows.dart';
 import '../../core/theme/app_spacing.dart';
 import '../../core/theme/app_text_styles.dart';
-import '../../core/widgets/app_button.dart';
 import '../../data/alphabet_data.dart';
+import 'kana_stroke_practice_sheet.dart';
 
 class KanaScreen extends StatefulWidget {
   const KanaScreen({super.key});
@@ -19,11 +18,13 @@ class _KanaSectionData {
   final String title;
   final List<Map<String, String>> items;
   final bool isYoon;
+  final bool hasAnimatedStrokeGif;
 
   const _KanaSectionData({
     required this.title,
     required this.items,
     this.isYoon = false,
+    this.hasAnimatedStrokeGif = false,
   });
 }
 
@@ -61,11 +62,22 @@ class _KanaScreenState extends State<KanaScreen> {
 
   void _onKanaTapped(
     Map<String, String> item,
-    List<Map<String, String>> sourceList,
+    _KanaSectionData section,
   ) {
     final char = item["jp"]!;
     GameManager.updateKanaProgress(char, _activeTab);
-    _showKanaPopup(context, item, sourceList);
+    final int initialIndex = section.items.indexOf(item);
+    KanaStrokePracticeSheet.show(
+      context,
+      activeTab: _activeTab,
+      sectionTitle: section.title,
+      sourceList: section.items,
+      initialIndex: initialIndex < 0 ? 0 : initialIndex,
+      hasAnimatedStrokeGif: section.hasAnimatedStrokeGif,
+      onCharacterViewed: (viewedChar) {
+        GameManager.updateKanaProgress(viewedChar, _activeTab);
+      },
+    );
   }
 
   String _t(String en, String id) {
@@ -85,6 +97,7 @@ class _KanaScreenState extends State<KanaScreen> {
         const _KanaSectionData(
           title: "GOJŪON (Basic 46)",
           items: AlphabetData.hiraBasic,
+          hasAnimatedStrokeGif: true,
         ),
         const _KanaSectionData(
           title: "DAKUON",
@@ -105,6 +118,7 @@ class _KanaScreenState extends State<KanaScreen> {
         const _KanaSectionData(
           title: "GOJŪON (Basic 46)",
           items: AlphabetData.kataBasic,
+          hasAnimatedStrokeGif: true,
         ),
         const _KanaSectionData(
           title: "DAKUON",
@@ -382,9 +396,8 @@ class _KanaScreenState extends State<KanaScreen> {
                               AppSpacing.xxl * scale,
                             ),
                             sliver: _buildSliverGrid(
-                              section.items,
+                              section,
                               isDark,
-                              isYoon: section.isYoon,
                               isTablet: isTablet,
                               scale: scale,
                             ),
@@ -407,12 +420,13 @@ class _KanaScreenState extends State<KanaScreen> {
   }
 
   Widget _buildSliverGrid(
-    List<Map<String, String>> dataList,
+    _KanaSectionData section,
     bool isDark, {
-    bool isYoon = false,
     required bool isTablet,
     required double scale,
   }) {
+    final List<Map<String, String>> dataList = section.items;
+    final bool isYoon = section.isYoon;
     final Color textColor =
         isDark ? AppColors.textPrimaryDark : AppColors.textPrimaryLight;
     final Color subTextColor =
@@ -444,7 +458,7 @@ class _KanaScreenState extends State<KanaScreen> {
             label: '${item["jp"]} (${item["ro"]})',
             selected: isLearned,
             child: GestureDetector(
-              onTap: () => _onKanaTapped(item, dataList),
+              onTap: () => _onKanaTapped(item, section),
               child: Container(
                 decoration: BoxDecoration(
                   color: isLearned
@@ -529,298 +543,5 @@ class _KanaScreenState extends State<KanaScreen> {
         ),
       ),
     );
-  }
-
-  void _showKanaPopup(
-    BuildContext context,
-    Map<String, String> initialItem,
-    List<Map<String, String>> sourceList,
-  ) {
-    final bool isDark = globalDarkMode.value;
-    final Color modalBg =
-        isDark ? AppColors.backgroundDark : AppColors.backgroundLight;
-    final Color textColor =
-        isDark ? AppColors.textPrimaryDark : AppColors.textPrimaryLight;
-    final Color subTextColor =
-        isDark ? AppColors.textSecondaryDark : AppColors.textSecondaryLight;
-    final Color cardColor =
-        isDark ? AppColors.surfaceDark : AppColors.surfaceLight;
-    final Color borderColor =
-        isDark ? AppColors.borderDark : AppColors.borderLight;
-    final Color primaryColor =
-        isDark ? AppColors.primaryDark : AppColors.primaryLight;
-    final double scale = _getScale(context);
-
-    final SignatureController controller = SignatureController(
-      penStrokeWidth: 5,
-      penColor: textColor,
-      exportBackgroundColor: cardColor,
-    );
-    int currentIndex = sourceList.indexOf(initialItem);
-
-    showDialog(
-      context: context,
-      builder: (BuildContext context) {
-        return Center(
-          child: Container(
-            constraints: const BoxConstraints(
-              maxWidth: AppSpacing.maxDialogWidth,
-            ),
-            child: Dialog(
-              backgroundColor: Colors.transparent,
-              elevation: 0,
-              child: Container(
-                decoration: BoxDecoration(
-                  color: modalBg,
-                  borderRadius: BorderRadius.circular(AppSpacing.radiusXxl),
-                  boxShadow: AppShadows.dialog(isDark),
-                ),
-                padding: EdgeInsets.all(AppSpacing.xl * scale),
-                child: StatefulBuilder(
-                  builder: (context, setStatePopup) {
-                    final currentItem = sourceList[currentIndex];
-                    final kana = currentItem["jp"]!;
-                    final romaji = currentItem["ro"]!;
-                    final meaning = _activeTab == 2
-                        ? (globalLanguage.value == 'id'
-                            ? currentItem["id"]
-                            : currentItem["en"])
-                        : null;
-
-                    void goToNext() {
-                      if (currentIndex < sourceList.length - 1) {
-                        setStatePopup(() {
-                          currentIndex++;
-                          controller.clear();
-                        });
-                        final nextChar = sourceList[currentIndex]["jp"]!;
-                        GameManager.updateKanaProgress(nextChar, _activeTab);
-                      }
-                    }
-
-                    void goToPrev() {
-                      if (currentIndex > 0) {
-                        setStatePopup(() {
-                          currentIndex--;
-                          controller.clear();
-                        });
-                        final prevChar = sourceList[currentIndex]["jp"]!;
-                        GameManager.updateKanaProgress(prevChar, _activeTab);
-                      }
-                    }
-
-                    return SingleChildScrollView(
-                      child: Column(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Row(
-                            children: [
-                              GestureDetector(
-                                onTap: () => Navigator.pop(context),
-                                child: Icon(
-                                  Icons.close_rounded,
-                                  color: subTextColor,
-                                ),
-                              ),
-                              const Spacer(),
-                              Text(
-                                _t("Learn Strokes", "Pelajari Coretan"),
-                                style: AppTextStyles.titleLarge.copyWith(
-                                  fontSize: 18 * scale,
-                                  fontWeight: FontWeight.w900,
-                                  color: textColor,
-                                ),
-                              ),
-                              const Spacer(),
-                              const SizedBox(width: 24),
-                            ],
-                          ),
-                          SizedBox(height: AppSpacing.xl * scale),
-
-                          Container(
-                            width: double.infinity,
-                            padding: EdgeInsets.symmetric(
-                              vertical: AppSpacing.lg * scale,
-                            ),
-                            decoration: BoxDecoration(
-                              color: cardColor,
-                              borderRadius:
-                                  BorderRadius.circular(AppSpacing.radiusXl),
-                              border: Border.all(color: borderColor),
-                            ),
-                            child: Column(
-                              children: [
-                                Text(
-                                  _t("How to draw", "Cara Menulis"),
-                                  style: AppTextStyles.labelSmall.copyWith(
-                                    color: subTextColor,
-                                    fontSize: 11 * scale,
-                                    letterSpacing: 1,
-                                  ),
-                                ),
-                                SizedBox(height: AppSpacing.sm * scale),
-                                if (_activeTab != 2)
-                                  Opacity(
-                                    opacity: isDark ? 0.88 : 1.0,
-                                    child: Image.asset(
-                                      _activeTab == 0
-                                          ? 'assets/gifs/hiragana_${romaji.toLowerCase()}.gif'
-                                          : 'assets/gifs/katakana_${romaji.toLowerCase()}.gif',
-                                      height: 90 * scale,
-                                      cacheHeight: (90 *
-                                              scale *
-                                              MediaQuery.of(context)
-                                                  .devicePixelRatio)
-                                          .toInt(),
-                                      errorBuilder: (c, e, s) => Text(
-                                        kana,
-                                        style: AppTextStyles.japaneseHero
-                                            .copyWith(
-                                          fontSize: 60 * scale,
-                                          color: textColor,
-                                        ),
-                                      ),
-                                    ),
-                                  )
-                                else
-                                  Text(
-                                    kana,
-                                    style: AppTextStyles.japaneseHero.copyWith(
-                                      fontSize: 60 * scale,
-                                      color: textColor,
-                                    ),
-                                  ),
-                                SizedBox(height: AppSpacing.xs * scale),
-                                Text(
-                                  romaji,
-                                  style: AppTextStyles.titleMedium.copyWith(
-                                    fontSize: 16 * scale,
-                                    fontWeight: FontWeight.w900,
-                                    color: primaryColor,
-                                  ),
-                                ),
-                                if (meaning != null) ...[
-                                  SizedBox(height: 4 * scale),
-                                  Text(
-                                    meaning,
-                                    style: AppTextStyles.bodyMedium.copyWith(
-                                      fontSize: 14 * scale,
-                                      color: subTextColor,
-                                      fontWeight: FontWeight.w600,
-                                    ),
-                                  ),
-                                ],
-                              ],
-                            ),
-                          ),
-                          SizedBox(height: AppSpacing.xl * scale),
-
-                          Row(
-                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                            children: [
-                              Text(
-                                _t("Practice", "Latihan"),
-                                style: AppTextStyles.titleMedium.copyWith(
-                                  color: textColor,
-                                  fontWeight: FontWeight.w800,
-                                  fontSize: 14 * scale,
-                                ),
-                              ),
-                              GestureDetector(
-                                onTap: () {
-                                  controller.clear();
-                                  setStatePopup(() {});
-                                },
-                                child: Row(
-                                  children: [
-                                    Icon(
-                                      Icons.cleaning_services_rounded,
-                                      size: 14,
-                                      color: primaryColor,
-                                    ),
-                                    const SizedBox(width: 4),
-                                    Text(
-                                      _t("ERASE", "HAPUS"),
-                                      style: AppTextStyles.labelSmall.copyWith(
-                                        color: primaryColor,
-                                        fontWeight: FontWeight.w900,
-                                        fontSize: 11 * scale,
-                                      ),
-                                    ),
-                                  ],
-                                ),
-                              ),
-                            ],
-                          ),
-                          SizedBox(height: AppSpacing.sm * scale),
-                          Container(
-                            height: 160 * scale,
-                            clipBehavior: Clip.hardEdge,
-                            decoration: BoxDecoration(
-                              color: cardColor,
-                              borderRadius:
-                                  BorderRadius.circular(AppSpacing.radiusXl),
-                              border: Border.all(color: borderColor, width: 2),
-                            ),
-                            child: Stack(
-                              children: [
-                                Center(
-                                  child: VerticalDivider(
-                                    color: borderColor,
-                                    thickness: 1,
-                                  ),
-                                ),
-                                Center(
-                                  child: Divider(
-                                    color: borderColor,
-                                    thickness: 1,
-                                  ),
-                                ),
-                                Signature(
-                                  controller: controller,
-                                  backgroundColor: Colors.transparent,
-                                ),
-                              ],
-                            ),
-                          ),
-                          SizedBox(height: AppSpacing.xl * scale),
-
-                          Row(
-                            children: [
-                              if (currentIndex > 0)
-                                Expanded(
-                                  child: AppButton(
-                                    label: _t("Prev", "Mundur"),
-                                    icon: Icons.arrow_back_rounded,
-                                    variant: AppButtonVariant.secondary,
-                                    height: 48,
-                                    onPressed: goToPrev,
-                                  ),
-                                ),
-                              if (currentIndex > 0 &&
-                                  currentIndex < sourceList.length - 1)
-                                SizedBox(width: AppSpacing.sm * scale),
-                              if (currentIndex < sourceList.length - 1)
-                                Expanded(
-                                  child: AppButton(
-                                    label: _t("Next", "Maju"),
-                                    icon: Icons.arrow_forward_rounded,
-                                    height: 48,
-                                    onPressed: goToNext,
-                                  ),
-                                ),
-                            ],
-                          ),
-                        ],
-                      ),
-                    );
-                  },
-                ),
-              ),
-            ),
-          ),
-        );
-      },
-    ).then((_) => controller.dispose());
   }
 }

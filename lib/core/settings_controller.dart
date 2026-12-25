@@ -1,15 +1,18 @@
 import 'package:flutter/material.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'game_manager.dart';
+import 'notification_service.dart';
 import 'repository/local_repository.dart';
 
 class SettingsController {
   static const String _themeKey = 'app_theme_mode';
   static const String _languageKey = 'app_language_code';
+  static const String _showRomajiKey = 'setting_show_romaji';
 
-  // ValueNotifier for reactive state management (MaterialApp theme)
+  // ValueNotifiers for reactive state management
   final ValueNotifier<ThemeMode> themeMode = ValueNotifier(ThemeMode.light);
   final ValueNotifier<Locale> locale = ValueNotifier(const Locale('en'));
+  final ValueNotifier<bool> showRomaji = ValueNotifier(false);
 
   // Singleton pattern for global access
   static final SettingsController _instance = SettingsController._internal();
@@ -17,9 +20,14 @@ class SettingsController {
   factory SettingsController() => _instance;
   SettingsController._internal();
 
-  /// Updates in-memory [themeMode], [locale], [globalDarkMode], and [globalLanguage]
-  /// synchronously without writing to disk or triggering a cloud sync.
-  void syncMemoryState({required bool isDark, required String langCode}) {
+  /// Updates in-memory [themeMode], [locale], [showRomaji], [globalDarkMode],
+  /// [globalLanguage], and [globalShowRomaji] synchronously without writing
+  /// to disk or triggering a cloud sync.
+  void syncMemoryState({
+    required bool isDark,
+    required String langCode,
+    bool? showRomaji,
+  }) {
     final ThemeMode targetTheme = isDark ? ThemeMode.dark : ThemeMode.light;
     final Locale targetLocale = Locale(langCode);
     if (globalDarkMode.value != isDark) {
@@ -34,6 +42,14 @@ class SettingsController {
     if (locale.value != targetLocale) {
       locale.value = targetLocale;
     }
+    if (showRomaji != null) {
+      if (globalShowRomaji.value != showRomaji) {
+        globalShowRomaji.value = showRomaji;
+      }
+      if (this.showRomaji.value != showRomaji) {
+        this.showRomaji.value = showRomaji;
+      }
+    }
   }
 
   /// Synchronizes theme and language with local storage, global notifiers,
@@ -42,6 +58,7 @@ class SettingsController {
     bool isDark,
     String langCode, {
     bool syncCloud = true,
+    bool languageChanged = false,
   }) async {
     final prefs = await SharedPreferences.getInstance();
 
@@ -68,6 +85,11 @@ class SettingsController {
         'setting_lang': langCode,
       });
     }
+
+    // 4. Reschedule active notifications so titles & bodies match the new language
+    if (languageChanged) {
+      await NotificationService().onLanguageChanged(langCode);
+    }
   }
 
   /// Strictly initialize settings from SharedPreferences on app startup.
@@ -90,8 +112,24 @@ class SettingsController {
         prefs.getString('setting_lang') ??
         'en';
 
+    // 3. Show Romaji Initialization
+    final bool savedShowRomaji = prefs.getBool(_showRomajiKey) ?? false;
+    globalShowRomaji.value = savedShowRomaji;
+    showRomaji.value = savedShowRomaji;
+
     // Synchronize local keys & notifiers without firing a premature cloud sync on boot
     await _syncPrefs(isDark, langCode, syncCloud: false);
+  }
+
+  /// Persists the "Show romaji" learning preference locally and queues cloud sync.
+  Future<void> setShowRomaji(bool enabled, {bool syncCloud = true}) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(_showRomajiKey, enabled);
+    globalShowRomaji.value = enabled;
+    showRomaji.value = enabled;
+    if (syncCloud) {
+      await LocalRepository.queueAction(_showRomajiKey, enabled);
+    }
   }
 
   /// Toggles between Light and Dark mode
@@ -103,7 +141,11 @@ class SettingsController {
   /// Toggles between English and Indonesian
   Future<void> toggleLanguage() async {
     final String nextLang = globalLanguage.value == 'en' ? 'id' : 'en';
-    await _syncPrefs(globalDarkMode.value, nextLang);
+    await _syncPrefs(
+      globalDarkMode.value,
+      nextLang,
+      languageChanged: true,
+    );
   }
 
   /// Explicitly sets the theme
@@ -111,8 +153,13 @@ class SettingsController {
     await _syncPrefs(isDark, globalLanguage.value);
   }
 
-  /// Explicitly sets the language
+  /// Explicitly sets the language and rebuilds scheduled notifications
   Future<void> setLanguage(String languageCode) async {
-    await _syncPrefs(globalDarkMode.value, languageCode);
+    final bool changed = globalLanguage.value != languageCode;
+    await _syncPrefs(
+      globalDarkMode.value,
+      languageCode,
+      languageChanged: changed,
+    );
   }
 }

@@ -16,7 +16,7 @@ if (keystorePropertiesFile.exists()) {
 
 android {
     // NAMA PAKET SUDAH DIUBAH DI SINI
-    namespace = "com.penacode.miraiku"
+    namespace = "com.penacode.miraiku_02"
     compileSdk = flutter.compileSdkVersion
     ndkVersion = flutter.ndkVersion
 
@@ -32,7 +32,7 @@ android {
 
     defaultConfig {
         // APPLICATION ID SUDAH DIUBAH DI SINI
-        applicationId = "com.penacode.miraiku"
+        applicationId = "com.penacode.miraiku_02"
         minSdk = flutter.minSdkVersion
         targetSdk = flutter.targetSdkVersion
         versionCode = flutter.versionCode

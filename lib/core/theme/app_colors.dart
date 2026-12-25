@@ -92,4 +92,53 @@ class AppColors {
   static const Color medalSilver = Color(0xFFC0C0C0);
   static const Color medalBronze = Color(0xFFCD7F32);
   static const Color kanjiPurple = Color(0xFF8E24AA);
+  static const Color kanjiPurpleDark = Color(0xFFD896FF);
+
+  // ==========================================
+  // 🎌 OMIKUJI FORTUNE WHEEL PALETTE (LIGHT & DARK)
+  // ==========================================
+  // 大吉 (Dai-kichi — Kin Gold, #F6B91E base; dark text contrast 10.1:1)
+  static const Color omikujiDaikichiStart = Color(0xFFFFE066);
+  static const Color omikujiDaikichiEnd = Color(0xFFF6B91E);
+  static const Color omikujiDaikichiAccentLight = Color(0xFFB47800);
+  static const Color omikujiDaikichiAccentDark = Color(0xFFFACC15);
+
+  // 中吉 (Chū-kichi — Shu-iro Vermilion, #E4572E base; white text + outline)
+  static const Color omikujiChukichiStart = Color(0xFFF06843);
+  static const Color omikujiChukichiBase = Color(0xFFE4572E);
+  static const Color omikujiChukichiEnd = Color(0xFFD64520);
+  static const Color omikujiChukichiAccentLight = Color(0xFFC8431F);
+  static const Color omikujiChukichiAccentDark = Color(0xFFF2744F);
+
+  // 小吉 (Shō-kichi — Ai-iro Indigo, #2F4C8F base; white text contrast 8.3:1)
+  static const Color omikujiShokichiStart = Color(0xFF3B5F9E);
+  static const Color omikujiShokichiBase = Color(0xFF2F4C8F);
+  static const Color omikujiShokichiEnd = Color(0xFF253D73);
+  static const Color omikujiShokichiAccentLight = Color(0xFF2F4C8F);
+  static const Color omikujiShokichiAccentDark = Color(0xFF7FA6E0);
+
+  // 末吉 (Sue-kichi — Hisui Jade, #1F9D6B base; white text contrast 5.2:1)
+  static const Color omikujiSuekichiStart = Color(0xFF26B07B);
+  static const Color omikujiSuekichiBase = Color(0xFF1F9D6B);
+  static const Color omikujiSuekichiEnd = Color(0xFF167B53);
+  static const Color omikujiSuekichiAccentLight = Color(0xFF167B53);
+  static const Color omikujiSuekichiAccentDark = Color(0xFF4ADE80);
+
+  // Sakura Blossom Accent
+  static const Color omikujiSakuraLight = Color(0xFFF7C6D0);
+  static const Color omikujiSakuraDark = Color(0xFFD48496);
+
+  // Wheel Rim & Center Hub Gradients
+  static const Color omikujiRimStart = Color(0xFFFFD978);
+  static const Color omikujiRimEnd = Color(0xFFD97706);
+  static const Color omikujiHubStartLight = Color(0xFFD95A2B);
+  static const Color omikujiHubEndLight = Color(0xFFB84A1C);
+  static const Color omikujiHubStartDark = Color(0xFFF49B72);
+  static const Color omikujiHubEndDark = Color(0xFFD9693A);
+
+  // Sheet Background Gradients (Cream -> Soft Peach in Light; Warm Dark -> Dim Persimmon in Dark)
+  static const Color omikujiSheetBgStartLight = Color(0xFFFAF6EE);
+  static const Color omikujiSheetBgEndLight = Color(0xFFFCE8DF);
+  static const Color omikujiSheetBgStartDark = Color(0xFF1C1A19);
+  static const Color omikujiSheetBgEndDark = Color(0xFF2B1B14);
 }

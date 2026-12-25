@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../../core/game_manager.dart';
 import '../../core/localization/app_localizations.dart';
+import '../../core/notification_service.dart';
 import '../../core/sound_manager.dart';
 import '../../core/theme/app_colors.dart';
 import '../../core/theme/app_shadows.dart';
@@ -12,7 +13,12 @@ import '../../core/widgets/app_badge.dart';
 import '../../core/widgets/app_button.dart';
 import '../../core/widgets/app_progress_bar.dart';
 import '../../core/widgets/app_snackbar.dart';
+import '../../data/lessons/lesson_models.dart';
+import '../../data/lessons/lesson_repository.dart';
+import '../../data/lessons/lesson_session_controller.dart';
+import '../../data/lessons/unit_quiz_session_controller.dart';
 import '../../data/quiz_repository.dart';
+import 'widgets/structured_lesson_body.dart';
 
 class ExerciseScreen extends StatefulWidget {
   final int unit;
@@ -23,6 +29,8 @@ class ExerciseScreen extends StatefulWidget {
   final ValueChanged<int>? onHeartDecreased;
   final bool isReplay;
   final String? hint;
+  final List<LessonExercise>? overrideExercises;
+  final UnitQuizDefinition? overrideUnitQuiz;
 
   const ExerciseScreen({
     super.key,
@@ -34,6 +42,8 @@ class ExerciseScreen extends StatefulWidget {
     this.onHeartDecreased,
     this.isReplay = false,
     this.hint,
+    this.overrideExercises,
+    this.overrideUnitQuiz,
   });
 
   @override
@@ -54,7 +64,12 @@ class _ExerciseScreenState extends State<ExerciseScreen> {
   late List<Map<String, dynamic>> _questions;
   late int _originalQuestionCount;
 
+  LessonSessionController? _lessonController;
+  UnitQuizSessionController? _unitQuizController;
+
   bool get isTestMode => widget.difficulty == 'test';
+  bool get _usesStructuredEngine =>
+      _lessonController != null || _unitQuizController != null;
   Timer? _countdownTimer;
   int _timeLeft = 900; // 15 Menit
 
@@ -113,6 +128,37 @@ class _ExerciseScreenState extends State<ExerciseScreen> {
       }
     });
 
+    final UnitQuizDefinition? resolvedUnitQuiz = widget.overrideUnitQuiz ??
+        (isTestMode
+            ? LessonRepository.resolveUnitQuiz('u${widget.unit}_test')
+            : null);
+
+    if (resolvedUnitQuiz != null) {
+      _unitQuizController = UnitQuizSessionController(
+        definition: resolvedUnitQuiz,
+        isReplay: widget.isReplay,
+      )..addListener(_onStructuredControllerChanged);
+      _questions = const [];
+      _originalQuestionCount = _unitQuizController!.totalQuestions;
+      return;
+    }
+
+    final List<LessonExercise>? resolvedExercises = widget.overrideExercises ??
+        LessonRepository.resolveLessonExercises(
+          widget.difficulty,
+          currentStars: widget.currentStars,
+        );
+
+    if (resolvedExercises != null && resolvedExercises.isNotEmpty) {
+      _lessonController = LessonSessionController(
+        exercises: resolvedExercises,
+        isReplay: widget.isReplay,
+      )..addListener(_onStructuredControllerChanged);
+      _questions = const [];
+      _originalQuestionCount = _lessonController!.originalGradedCount;
+      return;
+    }
+
     final allQuestions = List<Map<String, dynamic>>.from(
       QuizRepository.getQuestions(
         widget.unit,
@@ -139,7 +185,57 @@ class _ExerciseScreenState extends State<ExerciseScreen> {
   @override
   void dispose() {
     _countdownTimer?.cancel();
+    _lessonController?.removeListener(_onStructuredControllerChanged);
+    _lessonController?.dispose();
+    _unitQuizController?.removeListener(_onStructuredControllerChanged);
+    _unitQuizController?.dispose();
     super.dispose();
+  }
+
+  void _onStructuredControllerChanged() {
+    final bool completed = (_lessonController?.isCompleted ?? false) ||
+        (_unitQuizController?.isCompleted ?? false);
+    if (completed && !_hasCompletedQuiz) {
+      _completeStructuredSession();
+    }
+  }
+
+  Future<void> _completeStructuredSession() async {
+    if (_hasCompletedQuiz) return;
+    _hasCompletedQuiz = true;
+
+    final int xpGained = _lessonController != null
+        ? _lessonController!.xpEarned
+        : (_unitQuizController?.xpEarned ?? 0);
+
+    SoundManager.playSound('victory.mp3');
+    if (xpGained > 0) {
+      await GameManager.addXP(xpGained);
+    }
+    await NotificationService().markStudiedTodayAndCancelTodayRandomReminder();
+    widget.onQuizPassed?.call();
+  }
+
+  Future<void> _handleStructuredFeedback({
+    required bool isCorrect,
+    required bool shouldDeductHeart,
+  }) async {
+    if (isCorrect) {
+      HapticFeedback.lightImpact();
+      SoundManager.playSound('benar.mp3');
+      return;
+    }
+
+    HapticFeedback.mediumImpact();
+    SoundManager.playSound('salah.mp3');
+
+    if (shouldDeductHeart) {
+      await GameManager.decreaseHeart();
+      widget.onHeartDecreased?.call(globalHearts.value);
+      if (mounted && globalHearts.value <= 0) {
+        _showGameOverDialog(reason: AppLocalizations.outOfHearts());
+      }
+    }
   }
 
   void _startTimer() {
@@ -318,6 +414,7 @@ class _ExerciseScreenState extends State<ExerciseScreen> {
       if (xpGained > 0) {
         await GameManager.addXP(xpGained);
       }
+      await NotificationService().markStudiedTodayAndCancelTodayRandomReminder();
 
       const bool isPassed = true;
       if (widget.onQuizPassed != null) {
@@ -465,7 +562,7 @@ class _ExerciseScreenState extends State<ExerciseScreen> {
                 mainAxisAlignment: MainAxisAlignment.center,
                 children: [
                   const Icon(
-                    Icons.flash_on,
+                    Icons.bolt_rounded,
                     color: AppColors.streakFlame,
                     size: 20,
                   ),
@@ -602,19 +699,19 @@ class _ExerciseScreenState extends State<ExerciseScreen> {
                 mainAxisAlignment: MainAxisAlignment.spaceAround,
                 children: [
                   _buildStatItem(
-                    Icons.flash_on,
+                    Icons.bolt_rounded,
                     xpGained > 0 ? "+$xpGained" : "0",
                     "XP",
                     AppColors.streakFlame,
                   ),
                   _buildStatItem(
-                    Icons.favorite,
+                    Icons.favorite_rounded,
                     "${globalHearts.value}",
                     "HP",
                     AppColors.heartCrimson,
                   ),
                   _buildStatItem(
-                    Icons.check_circle,
+                    Icons.check_circle_rounded,
                     "$_score/$_originalQuestionCount",
                     _t("Score", "Skor"),
                     primaryColor,
@@ -694,6 +791,63 @@ class _ExerciseScreenState extends State<ExerciseScreen> {
 
   @override
   Widget build(BuildContext context) {
+    if (_usesStructuredEngine) {
+      return ListenableBuilder(
+        listenable: Listenable.merge([
+          globalDarkMode,
+          globalLanguage,
+          globalShowRomaji,
+        ]),
+        builder: (context, _) {
+          final bool isDark = globalDarkMode.value;
+          final String langCode = globalLanguage.value;
+          final Color bgColor =
+              isDark ? AppColors.backgroundDark : AppColors.backgroundLight;
+          final bool isDone = (_lessonController?.isCompleted ?? false) ||
+              (_unitQuizController?.isCompleted ?? false);
+
+          return PopScope(
+            canPop: isDone,
+            onPopInvokedWithResult: (didPop, result) {
+              if (didPop) return;
+              _showExitConfirmationDialog();
+            },
+            child: Scaffold(
+              backgroundColor: bgColor,
+              body: SafeArea(
+                child: _unitQuizController != null
+                    ? UnitQuizFlowView(
+                        controller: _unitQuizController!,
+                        isDark: isDark,
+                        langCode: langCode,
+                        onRequestExit: _showExitConfirmationDialog,
+                        onGradedFeedback: (snap) => _handleStructuredFeedback(
+                          isCorrect: snap.isCorrect,
+                          shouldDeductHeart: snap.shouldDeductHeart,
+                        ),
+                        onQuizDone: () => Navigator.pop(context),
+                      )
+                    : StructuredLessonFlowView(
+                        controller: _lessonController!,
+                        unitId: widget.unit,
+                        currentStars: widget.currentStars,
+                        isDark: isDark,
+                        langCode: langCode,
+                        forceShowRomaji: globalShowRomaji.value,
+                        onRequestExit: _showExitConfirmationDialog,
+                        onGradedFeedback: (snap) => _handleStructuredFeedback(
+                          isCorrect: snap.isCorrect,
+                          shouldDeductHeart: snap.shouldDeductHeart,
+                        ),
+                        onLessonDone: () => Navigator.pop(context),
+                      ),
+              ),
+            ),
+          );
+        },
+      );
+    }
+
     final currentQuestion = _questions[_currentQuestionIndex];
     final double progressPercent =
         _originalQuestionCount > 0 ? (_score) / _originalQuestionCount : 0.0;

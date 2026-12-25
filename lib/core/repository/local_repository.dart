@@ -8,6 +8,7 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 class LocalRepository {
   static const String _pendingActionsKey = 'pending_sync_actions';
   static bool _isSyncing = false;
+  static Future<bool>? _activeSyncFuture;
   static bool _hasPendingWhileSyncing = false;
   static int _retryCount = 0;
   static const int _maxRetries = 3;
@@ -18,9 +19,79 @@ class LocalRepository {
   /// progress changes are kept in local cache only and never pushed to Supabase.
   static bool Function()? isCloudSyncDisabled;
 
+  /// Optional test hook to intercept cloud metadata pushes without a live
+  /// Supabase client (used in unit tests to verify queue serialization).
+  @visibleForTesting
+  static Future<void> Function(Map<String, dynamic> updateData)?
+      debugCloudPushHandler;
+
   /// Indicates whether a cloud metadata update is currently in flight,
   /// allowing auth listeners to avoid redundant re-sync loops.
   static bool get isSyncing => _isSyncing;
+
+  /// Resets in-memory sync throttling/test hooks between unit tests.
+  @visibleForTesting
+  static void resetSyncStateForTesting() {
+    _isSyncing = false;
+    _activeSyncFuture = null;
+    _hasPendingWhileSyncing = false;
+    _retryCount = 0;
+    _nextAllowedRetry = null;
+    debugCloudPushHandler = null;
+  }
+
+  /// Returns `true` if the offline sync queue currently contains a pending
+  /// action for [key].
+  static Future<bool> hasPendingKey(String key) async {
+    final prefs = await SharedPreferences.getInstance();
+    final List<String> pending = prefs.getStringList(_pendingActionsKey) ?? [];
+    for (final itemStr in pending) {
+      try {
+        final decoded = jsonDecode(itemStr) as Map<String, dynamic>;
+        if (decoded['key'] == key) return true;
+      } catch (_) {}
+    }
+    return false;
+  }
+
+  /// Removes any queued pending action for [key] without triggering a sync.
+  ///
+  /// Used after an authoritative server RPC (e.g. `acquire_avatar`) succeeds so
+  /// a stale locally-queued value cannot overwrite the server's new balance.
+  static Future<void> removePendingKey(String key) async {
+    final prefs = await SharedPreferences.getInstance();
+    final List<String> pending = prefs.getStringList(_pendingActionsKey) ?? [];
+    if (pending.isEmpty) return;
+
+    final int beforeLen = pending.length;
+    pending.removeWhere((itemStr) {
+      try {
+        final decoded = jsonDecode(itemStr) as Map<String, dynamic>;
+        return decoded['key'] == key;
+      } catch (_) {
+        return false;
+      }
+    });
+
+    if (pending.length != beforeLen) {
+      if (pending.isEmpty) {
+        await prefs.remove(_pendingActionsKey);
+      } else {
+        await prefs.setStringList(_pendingActionsKey, pending);
+      }
+    }
+  }
+
+  /// Immediately clears all queued offline sync actions and resets retry state
+  /// (called upon logout or permanent account deletion so no stale action can
+  /// ever push after the account is gone).
+  static Future<void> clearPendingSyncQueue() async {
+    _hasPendingWhileSyncing = false;
+    _retryCount = 0;
+    _nextAllowedRetry = null;
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.remove(_pendingActionsKey);
+  }
 
   // --- 1. FALLBACK PATTERN: FETCH DATA ---
   static Future<Map<String, dynamic>> getUserProgress() async {
@@ -144,13 +215,13 @@ class LocalRepository {
   /// Returns `true` if the queue is empty or synced successfully, `false` if
   /// throttled, offline, or an error occurred. Never throws an unhandled
   /// exception on background/fire-and-forget invocations.
-  static Future<bool> syncPendingActions({bool ignoreBackoff = false}) async {
+  static Future<bool> syncPendingActions({bool ignoreBackoff = false}) {
     if (isCloudSyncDisabled?.call() == true) {
-      return false;
+      return Future<bool>.value(false);
     }
     if (_isSyncing) {
       _hasPendingWhileSyncing = true;
-      return false;
+      return Future<bool>.value(false);
     }
 
     // Guard: Prevent rapid retries and respect exponential backoff
@@ -158,36 +229,54 @@ class LocalRepository {
         _nextAllowedRetry != null &&
         DateTime.now().isBefore(_nextAllowedRetry!)) {
       debugPrint("Sync throttled: Backoff active until $_nextAllowedRetry");
-      return false;
+      return Future<bool>.value(false);
     }
 
-    final SupabaseClient supabase;
-    try {
-      supabase = Supabase.instance.client;
-    } catch (_) {
-      return false;
-    }
-
-    final session = supabase.auth.currentSession;
-    final user = supabase.auth.currentUser;
-    if (user == null || session == null || session.isExpired) {
-      return false;
-    }
-
-    final prefs = await SharedPreferences.getInstance();
-    final List<String> pending = prefs.getStringList(_pendingActionsKey) ?? [];
-    if (pending.isEmpty) return true;
-
+    // Lock synchronously before the first `await` so concurrent callers
+    // (including `flushQueue`) serialize reliably against this in-flight sync.
     _isSyncing = true;
+    late final Future<bool> syncFuture;
+    syncFuture = _runSyncPendingActions().whenComplete(() {
+      if (identical(_activeSyncFuture, syncFuture)) {
+        _activeSyncFuture = null;
+      }
+    });
+    _activeSyncFuture = syncFuture;
+    return syncFuture;
+  }
+
+  static Future<bool> _runSyncPendingActions() async {
     try {
+      final pushHandler = debugCloudPushHandler;
+      SupabaseClient? supabase;
+      if (pushHandler == null) {
+        try {
+          supabase = Supabase.instance.client;
+        } catch (_) {
+          return false;
+        }
+
+        final session = supabase.auth.currentSession;
+        final user = supabase.auth.currentUser;
+        if (user == null || session == null || session.isExpired) {
+          return false;
+        }
+      }
+
+      final prefs = await SharedPreferences.getInstance();
+      final List<String> pending = prefs.getStringList(_pendingActionsKey) ?? [];
+      if (pending.isEmpty) return true;
+
       // Aggregate all pending changes into a single batch update to avoid rate limits
       final Map<String, dynamic> updateData = {};
+      final Map<String, String?> sentTimestamps = {};
       for (final actionStr in pending) {
         try {
           final action = jsonDecode(actionStr) as Map<String, dynamic>;
           final key = action['key'] as String?;
           if (key != null) {
             updateData[key] = action['value'];
+            sentTimestamps[key] = action['timestamp'] as String?;
           }
         } catch (_) {}
       }
@@ -197,16 +286,23 @@ class LocalRepository {
         return true;
       }
 
-      await supabase.auth.updateUser(UserAttributes(data: updateData));
+      if (pushHandler != null) {
+        await pushHandler(Map<String, dynamic>.from(updateData));
+      } else {
+        await supabase!.auth.updateUser(UserAttributes(data: updateData));
+      }
 
-      // Remove only the keys that were included in this batch snapshot
+      // Remove only the keys that were included in this batch snapshot AND
+      // were not replaced by a newer queued action while the push was in flight.
       final List<String> currentPending =
           prefs.getStringList(_pendingActionsKey) ?? [];
       currentPending.removeWhere((itemStr) {
         try {
           final decoded = jsonDecode(itemStr) as Map<String, dynamic>;
           final k = decoded['key'] as String?;
-          return k != null && updateData.containsKey(k);
+          if (k == null || !updateData.containsKey(k)) return false;
+          final String? ts = decoded['timestamp'] as String?;
+          return ts == sentTimestamps[k];
         } catch (_) {
           return true;
         }
@@ -235,6 +331,7 @@ class LocalRepository {
       return false;
     } finally {
       _isSyncing = false;
+      _activeSyncFuture = null;
       if (_hasPendingWhileSyncing) {
         _hasPendingWhileSyncing = false;
         // If new actions arrived while a sync was in progress and we did not fail,
@@ -246,14 +343,27 @@ class LocalRepository {
     }
   }
 
-  /// Strictly await all pending actions being pushed to the cloud (e.g., before logout).
+  /// Strictly awaits any in-flight cloud sync AND flushes all remaining pending
+  /// actions to the cloud (e.g., before logout or before server-authoritative
+  /// RPCs like `acquire_avatar`).
   static Future<void> flushQueue() async {
+    // 1. Wait for any in-flight sync to settle so it cannot race with later RPCs.
+    while (_activeSyncFuture != null) {
+      await _activeSyncFuture;
+    }
+
+    // 2. Push any remaining pending actions now.
     final prefs = await SharedPreferences.getInstance();
     final List<String> pending = prefs.getStringList(_pendingActionsKey) ?? [];
-    if (pending.isEmpty) return;
+    if (pending.isNotEmpty) {
+      debugPrint("Flushing ${pending.length} pending actions...");
+      await syncPendingActions(ignoreBackoff: true);
+    }
 
-    debugPrint("Flushing ${pending.length} pending actions...");
-    await syncPendingActions(ignoreBackoff: true);
+    // 3. Await any follow-up sync scheduled inside `finally`.
+    while (_activeSyncFuture != null) {
+      await _activeSyncFuture;
+    }
   }
 
   static Future<void> _saveSingleCacheValue(

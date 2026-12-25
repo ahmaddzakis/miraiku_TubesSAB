@@ -1,11 +1,13 @@
-import 'dart:math';
 import 'package:flutter/material.dart';
 import 'package:google_sign_in/google_sign_in.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import '../../core/game_manager.dart';
+import '../../core/models/omikuji_models.dart';
+import '../../core/repository/avatar_repository.dart';
 import '../../core/repository/local_repository.dart';
+import '../../core/repository/omikuji_repository.dart';
 import '../../core/theme/app_colors.dart';
 import '../../core/theme/app_spacing.dart';
 import '../../core/theme/app_text_styles.dart';
@@ -15,11 +17,15 @@ import '../../core/widgets/app_card.dart';
 import '../../core/widgets/app_dialogs.dart';
 import '../../core/widgets/app_progress_bar.dart';
 import '../../core/widgets/app_snackbar.dart';
+import '../../core/widgets/user_avatar.dart';
 import '../leaderboard/screen_leaderboard.dart';
 import '../login/screen_auth.dart';
 import '../tracker/screen_jlpt_tracker.dart';
 import 'screen_notifications.dart';
 import 'screen_settings.dart';
+import 'widgets/daily_omikuji_card.dart';
+import 'widgets/omikuji_result_dialog.dart';
+import 'widgets/omikuji_wheel_sheet.dart';
 
 class _AchievementBadge {
   final String text;
@@ -46,13 +52,9 @@ class _ProfileScreenState extends State<ProfileScreen> {
   }
 
   // User Metadata
-  String _userName = 'MIRAIku User';
-  String _userDesc = 'Semangat Belajar Bahasa Jepang!';
   String _userEmail = 'miraiku@example.com';
 
   // Local Statistics
-  bool _isDailyClaimedToday = false;
-  bool _isClaimingDaily = false;
   bool _isBuyingShield = false;
 
   // Achievements Status
@@ -91,11 +93,13 @@ class _ProfileScreenState extends State<ProfileScreen> {
 
   Future<void> _initPrefs() async {
     prefs = await SharedPreferences.getInstance();
-    await _loadLocalStats();
+    await OmikujiRepository.instance.loadTodayStatus(forceRefresh: true);
     _loadSupabaseUserData();
-    setState(() {
-      _isPrefsInitialized = true;
-    });
+    if (mounted) {
+      setState(() {
+        _isPrefsInitialized = true;
+      });
+    }
   }
 
   void _loadSupabaseUserData() async {
@@ -103,10 +107,25 @@ class _ProfileScreenState extends State<ProfileScreen> {
     final user = _supabase?.auth.currentUser;
 
     if (mounted) {
+      final String resolvedName =
+          (meta['display_name'] as String?)?.trim().isNotEmpty == true
+              ? (meta['display_name'] as String).trim()
+              : globalDisplayName.value;
+      final String resolvedBio = meta.containsKey('bio') && meta['bio'] is String
+          ? (meta['bio'] as String)
+          : globalUserBio.value;
+
+      globalDisplayName.value = resolvedName;
+      globalUserBio.value = resolvedBio;
+      if (meta.containsKey('avatar_id')) {
+        final String? rawAvatarId = (meta['avatar_id'] as String?)?.trim();
+        globalAvatarId.value =
+            (rawAvatarId != null && rawAvatarId.isNotEmpty)
+                ? rawAvatarId
+                : null;
+      }
+
       setState(() {
-        _userName = meta['display_name'] ?? 'MIRAIku User';
-        _userDesc = meta['bio'] ?? 'Semangat Belajar Bahasa Jepang!';
-        globalAvatarUrl.value = meta['avatar_url'] ?? '';
         _userEmail = user?.email ?? 'miraiku@example.com';
 
         _claimedHiragana = meta['ach_hira'] ?? false;
@@ -121,138 +140,24 @@ class _ProfileScreenState extends State<ProfileScreen> {
         _claimedMirai = meta['ach_mirai'] ?? false;
       });
 
-      final String today = DateTime.now().toIso8601String().substring(0, 10);
-      final String? cloudLastClaim = meta['gm_last_daily_claim'];
-
-      if (cloudLastClaim == today) {
-        await prefs.setString('gm_last_daily_claim', today);
-        if (mounted) {
-          setState(() {
-            _isDailyClaimedToday = true;
-          });
-        }
-      } else {
-        await _loadLocalStats();
-      }
+      await OmikujiRepository.instance.loadTodayStatus(forceRefresh: true);
     }
   }
 
-  Future<void> _loadLocalStats() async {
-    await prefs.reload();
-    final String today = DateTime.now().toIso8601String().substring(0, 10);
-    final lastClaim = prefs.getString('gm_last_daily_claim');
+  /// Opens the interactive Daily Omikuji wheel bottom sheet, then shows the
+  /// fortune result dialog and animates the header XP update upon closing.
+  Future<void> _openDailyOmikujiWheel() async {
+    if (OmikujiRepository.instance.todayStatus.value?.claimed == true) return;
 
-    if (mounted) {
-      setState(() {
-        _isDailyClaimedToday = (lastClaim == today);
-      });
-    }
-  }
+    final OmikujiClaimRecord? record = await OmikujiWheelSheet.show(context);
+    if (!mounted || record == null) return;
 
-  /// Claims the Daily Omikuji Surprise Box (Core Drive 7: Unpredictability & Curiosity).
-  /// Grants guaranteed +50 base XP plus a random Omikuji fortune bonus:
-  /// - Daikichi (大吉 - Great Blessing): +50 Bonus XP (Total +100 XP)
-  /// - Chuukichi (中吉 - Middle Blessing): +25 Bonus XP (Total +75 XP)
-  /// - Shoukichi (小吉 - Small Blessing): +10 Bonus XP + 1 Heart (Total +60 XP + 1 HP)
-  Future<void> _claimDailyReward() async {
-    if (_isDailyClaimedToday || _isClaimingDaily) {
-      if (mounted && _isDailyClaimedToday) {
-        _showErrorDialog(
-          _t("Already Claimed", "Sudah Diklaim"),
-          _t(
-            "Come back tomorrow for your next Daily Omikuji!",
-            "Kembali lagi besok untuk kejutan Omikuji berikutnya!",
-          ),
-        );
-      }
-      return;
+    if (!record.alreadyClaimed) {
+      await OmikujiResultDialog.show(context, record: record);
     }
 
-    setState(() {
-      _isClaimingDaily = true;
-    });
-
-    try {
-      await prefs.reload();
-      final String today = DateTime.now().toIso8601String().substring(0, 10);
-      final String? lastClaim = prefs.getString('gm_last_daily_claim');
-
-      if (lastClaim == today) {
-        setState(() {
-          _isDailyClaimedToday = true;
-          _isClaimingDaily = false;
-        });
-        if (mounted) {
-          _showErrorDialog(
-            _t("Already Claimed", "Sudah Diklaim"),
-            _t(
-              "Come back tomorrow for your next Daily Omikuji!",
-              "Kembali lagi besok untuk kejutan Omikuji berikutnya!",
-            ),
-          );
-        }
-        return;
-      }
-
-      // Draw random Omikuji fortune (Core Drive 7)
-      final int roll = Random().nextInt(3);
-      int totalXpReward = 50;
-      String fortuneTitle = "";
-      String fortuneDetail = "";
-
-      if (roll == 0) {
-        // Daikichi (大吉)
-        totalXpReward = 100;
-        fortuneTitle = "大吉 • Daikichi!";
-        fortuneDetail = _t(
-          "Great Blessing! You received +50 Base XP and +50 Surprise Bonus XP (+100 XP total)!",
-          "Keberuntungan Besar! Kamu mendapat +50 XP Dasar dan +50 XP Bonus Kejutan (Total +100 XP)!",
-        );
-      } else if (roll == 1) {
-        // Chuukichi (中吉)
-        totalXpReward = 75;
-        fortuneTitle = "中吉 • Chūkichi!";
-        fortuneDetail = _t(
-          "Middle Blessing! You received +50 Base XP and +25 Surprise Bonus XP (+75 XP total)!",
-          "Keberuntungan Menengah! Kamu mendapat +50 XP Dasar dan +25 XP Bonus Kejutan (Total +75 XP)!",
-        );
-      } else {
-        // Shoukichi (小吉)
-        totalXpReward = 60;
-        fortuneTitle = "小吉 • Shōkichi!";
-        fortuneDetail = _t(
-          "Good Blessing! You received +50 Base XP, +10 Bonus XP, and +1 Heart recovery!",
-          "Keberuntungan Baik! Kamu mendapat +50 XP Dasar, +10 XP Bonus, dan pemulihan +1 Nyawa!",
-        );
-        await GameManager.addHeart(1);
-      }
-
-      await prefs.setString('gm_last_daily_claim', today);
-      globalXP.value += totalXpReward;
-      await prefs.setInt('gm_xp', globalXP.value);
-
-      await LocalRepository.queueActionsBatch({
-        'gm_last_daily_claim': today,
-        'gm_xp': globalXP.value,
-      });
-
-      if (mounted) {
-        setState(() {
-          _isDailyClaimedToday = true;
-          _isClaimingDaily = false;
-        });
-        _showSuccessDialog(
-          "$fortuneTitle\n\n$fortuneDetail",
-        );
-      }
-    } catch (e) {
-      if (mounted) {
-        setState(() {
-          _isClaimingDaily = false;
-        });
-        _showErrorDialog(_t("Claim Failed", "Gagal Klaim"), e.toString());
-      }
-    }
+    // Commit authoritative new XP so TopStatusBar animates smoothly after closing
+    OmikujiRepository.instance.commitDisplayXp(record.newXp);
   }
 
   Future<void> _buyStreakShield() async {
@@ -302,12 +207,24 @@ class _ProfileScreenState extends State<ProfileScreen> {
     if (meta[key] == true) return;
 
     try {
-      globalXP.value += 200;
-      await prefs.setInt('gm_xp', globalXP.value);
-      await LocalRepository.queueActionsBatch({
-        'gm_xp': globalXP.value,
-        key: true,
-      });
+      final bool isMiraiAchievement = key == 'ach_mirai';
+
+      if (isMiraiAchievement) {
+        // Mirai achievement grants the exclusive Mirai-tier avatar ('premium1') instead of +200 XP
+        await prefs.setBool(key, true);
+        await LocalRepository.queueActionsBatch({
+          key: true,
+        });
+        await AvatarRepository.instance.unlockMiraiAchievementAvatar();
+      } else {
+        globalXP.value += 200;
+        await prefs.setInt('gm_xp', globalXP.value);
+        await prefs.setBool(key, true);
+        await LocalRepository.queueActionsBatch({
+          'gm_xp': globalXP.value,
+          key: true,
+        });
+      }
 
       setState(() {
         if (key == 'ach_hira') _claimedHiragana = true;
@@ -324,7 +241,15 @@ class _ProfileScreenState extends State<ProfileScreen> {
 
       if (mounted) {
         _showSuccessDialog(
-          _t("Achievement Claimed! +200 XP", "Pencapaian Diklaim! +200 XP"),
+          isMiraiAchievement
+              ? _t(
+                  "Mirai Achievement Claimed! Exclusive Mirai Avatar unlocked in Edit Profile!",
+                  "Pencapaian Mirai Diklaim! Avatar eksklusif tingkat Mirai telah terbuka di Edit Profil!",
+                )
+              : _t(
+                  "Achievement Claimed! +200 XP",
+                  "Pencapaian Diklaim! +200 XP",
+                ),
         );
       }
     } catch (e) {
@@ -341,6 +266,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
     required Color accentColor,
     required bool isCompleted,
     required bool isClaimed,
+    String? claimButtonLabel,
     VoidCallback? onClaim,
   }) {
     final isDark = globalDarkMode.value;
@@ -414,7 +340,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
               )
             else if (isCompleted)
               AppButton(
-                label: _t("CLAIM 200 XP", "KLAIM 200 XP"),
+                label: claimButtonLabel ?? _t("CLAIM 200 XP", "KLAIM 200 XP"),
                 height: 50,
                 onPressed: () {
                   Navigator.pop(context);
@@ -551,13 +477,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
     );
   }
 
-  ImageProvider _getAvatarImage(String url) {
-    if (url.isNotEmpty && url.startsWith('http')) {
-      return NetworkImage(url);
-    } else {
-      return const AssetImage('assets/images/iconUtama.png');
-    }
-  }
+
 
   String _t(String en, String id) {
     return globalLanguage.value == 'id' ? id : en;
@@ -618,7 +538,12 @@ class _ProfileScreenState extends State<ProfileScreen> {
             child: RefreshIndicator(
               onRefresh: () async {
                 _loadSupabaseUserData();
-                await _loadLocalStats();
+                await Future.wait([
+                  OmikujiRepository.instance.loadTodayStatus(
+                    forceRefresh: true,
+                  ),
+                  AvatarRepository.instance.loadAvatarState(forceRefresh: true),
+                ]);
               },
               child: SingleChildScrollView(
                 physics: const AlwaysScrollableScrollPhysics(
@@ -628,166 +553,85 @@ class _ProfileScreenState extends State<ProfileScreen> {
                   children: [
                     const SizedBox(height: AppSpacing.xxl),
 
-                    // PROFILE HEADER
-                    Center(
-                      child: ValueListenableBuilder<String>(
-                        valueListenable: globalAvatarUrl,
-                        builder: (context, avatarUrl, _) {
-                          return Container(
-                            width: 130,
-                            height: 130,
-                            decoration: BoxDecoration(
-                              borderRadius:
-                                  BorderRadius.circular(AppSpacing.radiusXxl),
-                              border: Border.all(
-                                color: primaryColor,
-                                width: 3,
-                              ),
-                            ),
-                            child: Padding(
-                              padding: const EdgeInsets.all(4.0),
-                              child: ClipRRect(
-                                borderRadius:
-                                    BorderRadius.circular(AppSpacing.radiusXl),
-                                child: Image(
-                                  image: _getAvatarImage(avatarUrl),
-                                  fit: BoxFit.cover,
-                                ),
-                              ),
-                            ),
-                          );
-                        },
-                      ),
-                    ),
-                    const SizedBox(height: AppSpacing.xl),
-                    Padding(
-                      padding: AppSpacing.screenHorizontal,
-                      child: Column(
-                        children: [
-                          Text(
-                            _userName,
-                            textAlign: TextAlign.center,
-                            maxLines: 2,
-                            overflow: TextOverflow.ellipsis,
-                            style: AppTextStyles.displayMedium.copyWith(
-                              color: textColor,
-                            ),
-                          ),
-                          const SizedBox(height: AppSpacing.xs),
-                          Text(
-                            _userDesc,
-                            textAlign: TextAlign.center,
-                            maxLines: 2,
-                            overflow: TextOverflow.ellipsis,
-                            style: AppTextStyles.bodyMedium.copyWith(
-                              color: subTextColor,
-                            ),
-                          ),
-                          const SizedBox(height: 4),
-                          Text(
-                            _userEmail,
-                            textAlign: TextAlign.center,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: AppTextStyles.bodyMedium.copyWith(
-                              color: subTextColor.withValues(alpha: 0.7),
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-
-                    const SizedBox(height: AppSpacing.xxl),
-
-                    // DAILY OMIKUJI SURPRISE REWARDS CARD (Core Drive 7)
-                    Padding(
-                      padding: AppSpacing.screenHorizontal,
-                      child: AppCard(
-                        onTap: _claimDailyReward,
-                        borderColor: _isDailyClaimedToday
-                            ? borderColor
-                            : primaryColor,
-                        borderWidth: _isDailyClaimedToday ? 1.5 : 2.5,
-                        padding: const EdgeInsets.all(AppSpacing.lg),
-                        child: Row(
+                    // PROFILE HEADER (live-synced across app)
+                    ListenableBuilder(
+                      listenable: Listenable.merge([
+                        globalAvatarId,
+                        globalDisplayName,
+                        globalUserBio,
+                      ]),
+                      builder: (context, _) {
+                        final String userName = globalDisplayName.value;
+                        final String userBio = globalUserBio.value;
+                        return Column(
                           children: [
-                            Container(
-                              padding: const EdgeInsets.all(AppSpacing.md),
-                              decoration: BoxDecoration(
-                                color: (_isDailyClaimedToday
-                                        ? subTextColor
-                                        : primaryColor)
-                                    .withValues(alpha: 0.12),
-                                borderRadius:
-                                    BorderRadius.circular(AppSpacing.radiusLg),
-                              ),
-                              child: Icon(
-                                _isDailyClaimedToday
-                                    ? Icons.check_circle_rounded
-                                    : Icons.card_giftcard_rounded,
-                                color: _isDailyClaimedToday
-                                    ? subTextColor
-                                    : primaryColor,
-                                size: 32,
+                            Center(
+                              child: UserAvatar(
+                                avatarId: globalAvatarId.value,
+                                displayName: userName,
+                                size: 130,
+                                isDark: isDark,
                               ),
                             ),
-                            const SizedBox(width: AppSpacing.md),
-                            Expanded(
+                            const SizedBox(height: AppSpacing.xl),
+                            Padding(
+                              padding: AppSpacing.screenHorizontal,
                               child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
                                 children: [
                                   Text(
-                                    _t(
-                                      "Daily Omikuji Surprise",
-                                      "Kejutan Omikuji Harian",
-                                    ),
-                                    style: AppTextStyles.labelMedium.copyWith(
-                                      color: subTextColor,
+                                    userName,
+                                    textAlign: TextAlign.center,
+                                    maxLines: 2,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: AppTextStyles.displayMedium.copyWith(
+                                      color: textColor,
                                     ),
                                   ),
-                                  const SizedBox(height: 4),
-                                  Row(
-                                    children: [
-                                      Flexible(
-                                        child: Text(
-                                          _isDailyClaimedToday
-                                              ? _t(
-                                                  "Already Claimed Today",
-                                                  "Sudah Diklaim Hari Ini",
-                                                )
-                                              : _t(
-                                                  "Draw Fortune (+50~100 XP)",
-                                                  "Ambil Omikuji (+50~100 XP)",
-                                                ),
-                                          style: AppTextStyles.titleMedium
-                                              .copyWith(
-                                            color: textColor,
-                                            fontWeight: FontWeight.w900,
-                                          ),
-                                        ),
+                                  if (userBio.trim().isNotEmpty) ...[
+                                    const SizedBox(height: AppSpacing.xs),
+                                    Text(
+                                      userBio,
+                                      textAlign: TextAlign.center,
+                                      maxLines: 2,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: AppTextStyles.bodyMedium.copyWith(
+                                        color: subTextColor,
                                       ),
-                                      if (!_isDailyClaimedToday) ...[
-                                        const SizedBox(width: AppSpacing.xs),
-                                        Container(
-                                          padding: const EdgeInsets.all(4),
-                                          decoration: const BoxDecoration(
-                                            color: AppColors.starGold,
-                                            shape: BoxShape.circle,
-                                          ),
-                                          child: const Icon(
-                                            Icons.auto_awesome_rounded,
-                                            color: Colors.black,
-                                            size: 14,
-                                          ),
-                                        ),
-                                      ],
-                                    ],
+                                    ),
+                                  ],
+                                  const SizedBox(height: 4),
+                                  Text(
+                                    _userEmail,
+                                    textAlign: TextAlign.center,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: AppTextStyles.bodyMedium.copyWith(
+                                      color:
+                                          subTextColor.withValues(alpha: 0.7),
+                                    ),
                                   ),
                                 ],
                               ),
                             ),
                           ],
-                        ),
+                        );
+                      },
+                    ),
+
+                    const SizedBox(height: AppSpacing.xxl),
+
+                    // DAILY OMIKUJI SURPRISE WHEEL CARD (Core Drive 7, 2, 6)
+                    Padding(
+                      padding: AppSpacing.screenHorizontal,
+                      child: ValueListenableBuilder<OmikujiTodayStatus?>(
+                        valueListenable: OmikujiRepository.instance.todayStatus,
+                        builder: (context, omikujiStatus, _) {
+                          return DailyOmikujiCard(
+                            status: omikujiStatus,
+                            langCode: globalLanguage.value,
+                            onSpinTap: _openDailyOmikujiWheel,
+                          );
+                        },
                       ),
                     ),
 
@@ -1357,8 +1201,8 @@ class _ProfileScreenState extends State<ProfileScreen> {
                                               accentColor: primaryColor,
                                               title: _t("Mirai", "Mirai"),
                                               description: _t(
-                                                "The ultimate goal! Complete all level tests from Unit 1 to Unit 4.",
-                                                "Tujuan akhir! Selesaikan semua ujian level dari Unit 1 hingga Unit 4.",
+                                                "The ultimate goal! Complete all level tests from Unit 1 to Unit 4 to unlock the exclusive Mirai-tier avatar.",
+                                                "Tujuan akhir! Selesaikan semua ujian level dari Unit 1 hingga Unit 4 untuk membuka avatar eksklusif tingkat Mirai.",
                                               ),
                                               progress: (finishedUnits / 4)
                                                   .clamp(0.0, 1.0),
@@ -1370,6 +1214,10 @@ class _ProfileScreenState extends State<ProfileScreen> {
                                                     ),
                                               isCompleted: isAllUnitsFinished,
                                               isClaimed: _claimedMirai,
+                                              claimButtonLabel: _t(
+                                                "CLAIM MIRAI AVATAR",
+                                                "KLAIM AVATAR MIRAI",
+                                              ),
                                               onClaim: () => _claimAchievement(
                                                 'ach_mirai',
                                               ),
@@ -1575,6 +1423,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
     String? progressLabel,
     bool isCompleted = false,
     bool isClaimed = false,
+    String? claimButtonLabel,
     VoidCallback? onClaim,
     required Color cardColor,
     required Color textColor,
@@ -1583,6 +1432,8 @@ class _ProfileScreenState extends State<ProfileScreen> {
     required Color subTextColor,
     required Color primaryColor,
   }) {
+    final String resolvedClaimLabel =
+        claimButtonLabel ?? _t("CLAIM 200 XP", "KLAIM 200 XP");
     Widget bottomWidget = const SizedBox.shrink();
     if (isClaimed) {
       bottomWidget = Row(
@@ -1613,7 +1464,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
           child: FittedBox(
             fit: BoxFit.scaleDown,
             child: Text(
-              _t("CLAIM 200 XP", "KLAIM 200 XP"),
+              resolvedClaimLabel,
               style: AppTextStyles.labelSmall.copyWith(
                 fontSize: 10,
                 color: Colors.white,
@@ -1640,6 +1491,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
         accentColor: accentColor,
         isCompleted: isCompleted,
         isClaimed: isClaimed,
+        claimButtonLabel: resolvedClaimLabel,
         onClaim: onClaim,
       ),
       child: Container(

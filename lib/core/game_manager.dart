@@ -5,7 +5,10 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import 'sound_manager.dart';
 import 'notification_service.dart';
+import 'random_reminder_scheduler.dart';
+import 'repository/avatar_repository.dart';
 import 'repository/local_repository.dart';
+import 'repository/omikuji_repository.dart';
 import 'settings_controller.dart';
 import 'widget_service.dart';
 
@@ -21,8 +24,16 @@ final ValueNotifier<String> globalTimerText = ValueNotifier<String>("Penuh");
 
 final ValueNotifier<bool> globalDarkMode = ValueNotifier<bool>(false);
 final ValueNotifier<String> globalLanguage = ValueNotifier<String>('en');
+final ValueNotifier<bool> globalShowRomaji = ValueNotifier<bool>(false);
 final ValueNotifier<bool> globalIsPremium = ValueNotifier<bool>(false);
 final ValueNotifier<String> globalAvatarUrl = ValueNotifier<String>('');
+final ValueNotifier<String?> globalAvatarId = ValueNotifier<String?>(null);
+final ValueNotifier<Set<String>> globalOwnedAvatarIds =
+    ValueNotifier<Set<String>>(const <String>{});
+final ValueNotifier<String> globalDisplayName =
+    ValueNotifier<String>('MIRAIku User');
+final ValueNotifier<String> globalUserBio =
+    ValueNotifier<String>(GameManager.defaultUserBio);
 final ValueNotifier<TimeOfDay> globalReminderTime = ValueNotifier<TimeOfDay>(
   const TimeOfDay(hour: 19, minute: 0),
 );
@@ -36,6 +47,7 @@ final ValueNotifier<List<dynamic>> globalSimulationHistory =
     ValueNotifier<List<dynamic>>([]);
 
 class GameManager {
+  static const String defaultUserBio = 'こんにちは !!!';
   static const int maxHearts = 5;
   static const int maxStreakShields = 3;
   static const int streakShieldCostXP = 300;
@@ -75,6 +87,7 @@ class GameManager {
       await _calculateOfflineRegen(prefs);
       _startTicker();
       _startAuthListener();
+      unawaited(AvatarRepository.instance.loadAvatarState(forceRefresh: true));
     } catch (e) {
       debugPrint("GameManager Initialization Error: $e");
     }
@@ -83,12 +96,25 @@ class GameManager {
   // Helper untuk update state global dari metadata
   static void _updateLocalStateFromMeta(
     Map<String, dynamic> meta,
-    SharedPreferences prefs,
-  ) {
-    // 1. Core Stats (Anti-Rollback logic for XP)
-    final int cloudXP = (meta['gm_xp'] as num?)?.toInt() ?? 0;
-    final int localXP = prefs.getInt('gm_xp') ?? 0;
-    globalXP.value = cloudXP > localXP ? cloudXP : localXP;
+    SharedPreferences prefs, {
+    bool trustServerXp = false,
+  }) {
+    // 1. Core Stats
+    // - When hydrating from an authoritative server response (`trustServerXp == true`)
+    //   and no local XP edits are pending, accept the server balance directly so
+    //   legitimate XP deductions (avatar purchases, cross-device spending) persist.
+    // - When hydrating from disk-cached JWT on cold start (`trustServerXp == false`),
+    //   prefer the persisted local `gm_xp` (updated immediately after purchases)
+    //   until the async authoritative server refresh finishes.
+    final int? cloudXP = (meta['gm_xp'] as num?)?.toInt();
+    final int? localXP = prefs.getInt('gm_xp');
+    if (trustServerXp && cloudXP != null) {
+      globalXP.value = cloudXP;
+    } else if (localXP != null) {
+      globalXP.value = localXP;
+    } else {
+      globalXP.value = cloudXP ?? 0;
+    }
 
     globalHearts.value =
         (meta['gm_hearts'] as num?)?.toInt() ?? prefs.getInt('gm_hearts') ?? 5;
@@ -115,26 +141,71 @@ class GameManager {
         prefs.getString('app_language') ??
         prefs.getString('setting_lang') ??
         'en';
+    final bool resolvedShowRomaji =
+        meta['setting_show_romaji'] ??
+        prefs.getBool('setting_show_romaji') ??
+        false;
     globalDarkMode.value = resolvedDark;
     globalLanguage.value = resolvedLang;
+    globalShowRomaji.value = resolvedShowRomaji;
     SettingsController.instance.syncMemoryState(
       isDark: resolvedDark,
       langCode: resolvedLang,
+      showRomaji: resolvedShowRomaji,
     );
 
-    // Restore notification preference
+    // Restore notification preference (only if OS notification permission is granted)
+    final bool hasNotifPermission =
+        NotificationService().isPermissionGranted.value;
     final bool isReminderOn =
-        meta['is_daily_reminder_on'] ??
-        prefs.getBool('is_daily_reminder_on') ??
-        false;
+        (meta['is_daily_reminder_on'] ??
+                prefs.getBool('is_daily_reminder_on') ??
+                false) ==
+            true &&
+        hasNotifPermission;
     prefs.setBool('is_daily_reminder_on', isReminderOn);
     if (isReminderOn) {
       NotificationService().scheduleDailyStudyReminder(globalLanguage.value);
+    }
+
+    if (hasNotifPermission) {
+      unawaited(
+        NotificationService().rescheduleRandomStudyReminders(
+          globalLanguage.value,
+        ),
+      );
     }
     globalIsPremium.value =
         meta['is_premium'] ?? prefs.getBool('is_premium') ?? false;
     globalAvatarUrl.value =
         meta['avatar_url'] ?? prefs.getString('gm_avatar_url') ?? '';
+    final String? hydratedAvatarId =
+        ((meta['avatar_id'] as String?) ?? prefs.getString('gm_avatar_id'))
+            ?.trim();
+    globalAvatarId.value =
+        (hydratedAvatarId != null && hydratedAvatarId.isNotEmpty)
+            ? hydratedAvatarId
+            : null;
+    final List<String> hydratedOwned =
+        prefs.getStringList('gm_owned_avatar_ids') ?? <String>[];
+    globalOwnedAvatarIds.value = Set<String>.unmodifiable(hydratedOwned);
+
+    final String? metaName = (meta['display_name'] as String?)?.trim();
+    final String? localName =
+        (prefs.getString('display_name') ?? prefs.getString('cache_display_name'))
+            ?.trim();
+    if (metaName != null && metaName.isNotEmpty) {
+      globalDisplayName.value = metaName;
+    } else if (localName != null && localName.isNotEmpty) {
+      globalDisplayName.value = localName;
+    }
+
+    final Object? rawBio = meta.containsKey('bio')
+        ? meta['bio']
+        : (prefs.getString('bio') ?? prefs.getString('cache_bio'));
+    if (rawBio is String) {
+      globalUserBio.value = rawBio;
+    }
 
     // Reminder Time
     final int rHour =
@@ -236,6 +307,7 @@ class GameManager {
   static void _saveProgressToLocal(SharedPreferences prefs) {
     prefs.setInt('gm_hearts', globalHearts.value);
     prefs.setInt('gm_xp', globalXP.value);
+    prefs.setInt('cache_gm_xp', globalXP.value);
     prefs.setInt('gm_streak', globalStreak.value);
     prefs.setInt('gm_streak_shields', globalStreakShields.value);
     prefs.setInt('simulation_completed_count', globalSimulationCount.value);
@@ -245,6 +317,17 @@ class GameManager {
     prefs.setString('app_language', globalLanguage.value);
     prefs.setBool('is_premium', globalIsPremium.value);
     prefs.setString('gm_avatar_url', globalAvatarUrl.value);
+    if (globalAvatarId.value != null && globalAvatarId.value!.isNotEmpty) {
+      prefs.setString('gm_avatar_id', globalAvatarId.value!);
+    } else {
+      prefs.remove('gm_avatar_id');
+    }
+    prefs.setStringList(
+      'gm_owned_avatar_ids',
+      globalOwnedAvatarIds.value.toList(),
+    );
+    prefs.setString('display_name', globalDisplayName.value);
+    prefs.setString('bio', globalUserBio.value);
     prefs.setInt('reminder_hour', globalReminderTime.value.hour);
     prefs.setInt('reminder_minute', globalReminderTime.value.minute);
     prefs.setStringList('learned_hiragana_list', globalLearnedHiragana.value);
@@ -268,6 +351,10 @@ class GameManager {
     globalHearts.value = 5;
     globalXP.value = 0;
     globalAvatarUrl.value = '';
+    globalAvatarId.value = null;
+    globalOwnedAvatarIds.value = const <String>{};
+    globalDisplayName.value = 'MIRAIku User';
+    globalUserBio.value = defaultUserBio;
     globalStreak.value = 0;
     globalStreakShields.value = 0;
     globalSimulationCount.value = 0;
@@ -279,9 +366,15 @@ class GameManager {
     globalSimulationHistory.value = [];
     globalTimerText.value = "Penuh";
     _lastHeartLossTime = null;
+    OmikujiRepository.instance.resetMemoryState();
+    AvatarRepository.instance.resetMemoryState();
 
-    // 2. Clear notification preferences
+    // 2. Clear notification preferences, cancel scheduled notifications, & clear sync queue
     await prefs.setBool('is_daily_reminder_on', false);
+    try {
+      await NotificationService().cancelAll();
+    } catch (_) {}
+    await LocalRepository.clearPendingSyncQueue();
 
     // 3. Hapus semua data terkait game di SharedPreferences agar tidak bocor ke user lain
     final keys = prefs.getKeys().toList();
@@ -291,16 +384,23 @@ class GameManager {
           key.startsWith('u3_') ||
           key.startsWith('u4_') ||
           key.startsWith('gm_') ||
+          key.startsWith('ach_') ||
           key.startsWith('learned_') ||
           key.startsWith('setting_') ||
           key.startsWith('cache_') || // Wipe cache keys
+          key.startsWith('random_reminder_') ||
           key == 'display_name' ||
           key == 'bio' ||
           key == 'is_premium' ||
+          key == 'is_daily_reminder_on' ||
+          key == RandomReminderScheduler.prefKeyEnabled ||
+          key == 'reminder_hour' ||
+          key == 'reminder_minute' ||
           key == 'is_simulation_unlocked' ||
           key == 'unlocked_sim_n5' ||
           key == 'simulation_completed_count' ||
           key == 'simulation_history' ||
+          key == 'active_simulation_session_v2' ||
           key == 'last_claimed_streak' ||
           key == 'has_new_activity' ||
           key == 'pending_sync_actions') {
@@ -308,6 +408,34 @@ class GameManager {
         await prefs.remove(key);
       }
     }
+  }
+
+  /// Comprehensively wipes all local user data, offline sync queue, scheduled
+  /// notifications, home-screen streak widget, and in-memory caches after a
+  /// permanent account deletion succeeds on the server.
+  ///
+  /// Device UI language (`app_language`) and dark/light theme (`is_dark_mode`)
+  /// preferences are preserved so the post-deletion Welcome/Login screen keeps
+  /// a consistent visual appearance.
+  static Future<void> wipeAllLocalUserDataOnAccountDeletion() async {
+    try {
+      await NotificationService().cancelAll();
+    } catch (_) {}
+
+    try {
+      await WidgetService.updateStreakWidget(0);
+    } catch (_) {}
+
+    await resetProgress();
+
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.remove('dev_quick_email');
+    await prefs.remove('dev_quick_password');
+
+    try {
+      PaintingBinding.instance.imageCache.clear();
+      PaintingBinding.instance.imageCache.clearLiveImages();
+    } catch (_) {}
   }
 
   static Future<void> setDevSession(bool active) async {
@@ -345,6 +473,10 @@ class GameManager {
     globalSimulationCount.value = 0;
     globalIsPremium.value = false;
     globalAvatarUrl.value = '';
+    globalAvatarId.value = null;
+    globalOwnedAvatarIds.value = const <String>{};
+    globalDisplayName.value = 'Developer MIRAIku';
+    globalUserBio.value = defaultUserBio;
     globalLearnedHiragana.value = [];
     globalLearnedKatakana.value = [];
     globalLearnedKanji.value = [];
@@ -357,7 +489,7 @@ class GameManager {
     final String todayIso = today.toIso8601String();
     await prefs.setString('gm_last_login', todayIso);
     await prefs.setString('display_name', 'Developer MIRAIku');
-    await prefs.setString('bio', 'Semangat Belajar Bahasa Jepang!');
+    await prefs.setString('bio', defaultUserBio);
 
     _saveProgressToLocal(prefs);
 
@@ -375,7 +507,7 @@ class GameManager {
       'simulation_history': <dynamic>[],
       'gm_last_login': todayIso,
       'display_name': 'Developer MIRAIku',
-      'bio': 'Semangat Belajar Bahasa Jepang!',
+      'bio': defaultUserBio,
       'ach_hira': false,
       'ach_kata': false,
       'ach_kanji': false,
@@ -392,14 +524,25 @@ class GameManager {
   }
 
   // Inisialisasi akun baru dengan nilai default
-  static Future<void> initializeNewAccount() async {
+  static Future<void> initializeNewAccount({
+    String? displayName,
+    String? bio,
+  }) async {
     final prefs = await SharedPreferences.getInstance();
 
     // 1. Set default values
+    final String? trimmedName = displayName?.trim();
+    if (trimmedName != null && trimmedName.isNotEmpty) {
+      globalDisplayName.value = trimmedName;
+    }
+    globalUserBio.value =
+        (bio != null && bio.trim().isNotEmpty) ? bio.trim() : defaultUserBio;
     globalHearts.value = 5;
     globalStreak.value = 1; // Hari pertama login
     globalStreakShields.value = 1; // Free starter Streak Shield (Core Drive 4 & 8)
     globalXP.value = 0;
+    globalAvatarId.value = null;
+    globalOwnedAvatarIds.value = const <String>{};
     globalSimulationCount.value = 0;
     globalIsPremium.value = false;
     globalReminderTime.value = const TimeOfDay(hour: 19, minute: 0);
@@ -430,7 +573,21 @@ class GameManager {
     _saveProgressToLocal(prefs);
 
     // 5. Sync to Cloud
-    await syncToCloud();
+    await syncToCloud(
+      displayName:
+          (trimmedName != null && trimmedName.isNotEmpty) ? trimmedName : null,
+      bio: globalUserBio.value,
+    );
+  }
+
+  /// Exposes metadata hydration for deterministic unit tests.
+  @visibleForTesting
+  static void hydrateFromMetaForTesting(
+    Map<String, dynamic> meta,
+    SharedPreferences prefs, {
+    bool trustServerXp = false,
+  }) {
+    _updateLocalStateFromMeta(meta, prefs, trustServerXp: trustServerXp);
   }
 
   // Fetch latest cloud data and hydrate state (used during login/startup)
@@ -438,7 +595,13 @@ class GameManager {
     try {
       final meta = await LocalRepository.getUserProgress();
       final prefs = await SharedPreferences.getInstance();
-      _updateLocalStateFromMeta(meta, prefs);
+      final bool hasPendingXp = await LocalRepository.hasPendingKey('gm_xp');
+      _updateLocalStateFromMeta(
+        meta,
+        prefs,
+        trustServerXp: !hasPendingXp,
+      );
+      unawaited(AvatarRepository.instance.loadAvatarState(forceRefresh: true));
       debugPrint("State hydrated successfully from cloud.");
     } catch (e) {
       debugPrint("State hydration error: $e");
@@ -454,20 +617,32 @@ class GameManager {
       final session = data.session;
 
       if (event == AuthChangeEvent.signedIn) {
-        if (session != null) {
+        if (session != null && !AvatarRepository.instance.isAcquiring) {
           final user = session.user;
           final prefs = await SharedPreferences.getInstance();
-          _updateLocalStateFromMeta(user.userMetadata ?? {}, prefs);
+          final bool hasPendingXp = await LocalRepository.hasPendingKey('gm_xp');
+          _updateLocalStateFromMeta(
+            user.userMetadata ?? {},
+            prefs,
+            trustServerXp: !hasPendingXp,
+          );
           await _checkDailyStreak(prefs);
           await _calculateOfflineRegen(prefs);
         }
       } else if (event == AuthChangeEvent.userUpdated) {
         // Avoid re-hydrating and triggering a feedback sync loop while our own
-        // LocalRepository batch sync is pushing metadata updates.
-        if (session != null && !LocalRepository.isSyncing) {
+        // LocalRepository batch sync or avatar purchase is pushing updates.
+        if (session != null &&
+            !LocalRepository.isSyncing &&
+            !AvatarRepository.instance.isAcquiring) {
           final user = session.user;
           final prefs = await SharedPreferences.getInstance();
-          _updateLocalStateFromMeta(user.userMetadata ?? {}, prefs);
+          final bool hasPendingXp = await LocalRepository.hasPendingKey('gm_xp');
+          _updateLocalStateFromMeta(
+            user.userMetadata ?? {},
+            prefs,
+            trustServerXp: !hasPendingXp,
+          );
         }
       } else if (event == AuthChangeEvent.signedOut) {
         // Reset state di memori dan lokal saat logout
@@ -733,6 +908,11 @@ class GameManager {
     globalXP.value += amount;
     await prefs.setInt('gm_xp', globalXP.value);
     await LocalRepository.queueAction('gm_xp', globalXP.value);
+    if (amount > 0) {
+      unawaited(
+        NotificationService().markStudiedTodayAndCancelTodayRandomReminder(),
+      );
+    }
   }
 
   // Fungsi Pakai XP (Spend XP)
@@ -849,6 +1029,9 @@ class GameManager {
       'gm_simulation_count',
       globalSimulationCount.value,
     );
+    unawaited(
+      NotificationService().markStudiedTodayAndCancelTodayRandomReminder(),
+    );
   }
 
   // Update Kana/Alphabet Progress
@@ -898,6 +1081,9 @@ class GameManager {
 
     if (updated && cloudKey != null && updatedList != null) {
       await LocalRepository.queueAction(cloudKey, updatedList);
+      unawaited(
+        NotificationService().markStudiedTodayAndCancelTodayRandomReminder(),
+      );
     }
   }
 }

@@ -1,6 +1,8 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../../core/game_manager.dart';
+import '../../core/localization/app_localizations.dart';
 import '../../core/notification_service.dart';
 import '../../core/repository/local_repository.dart';
 import '../../core/theme/app_colors.dart';
@@ -16,59 +18,106 @@ class NotificationsScreen extends StatefulWidget {
   State<NotificationsScreen> createState() => _NotificationsScreenState();
 }
 
-class _NotificationsScreenState extends State<NotificationsScreen> {
+class _NotificationsScreenState extends State<NotificationsScreen>
+    with WidgetsBindingObserver {
   bool _isReminderOn = false;
   bool _isLoading = true;
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _loadSettings();
   }
 
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      _loadSettings();
+    }
+  }
+
   Future<void> _loadSettings() async {
+    final bool hasPermission =
+        await NotificationService().checkPermissionStatus();
     final prefs = await SharedPreferences.getInstance();
+    final bool savedReminder = prefs.getBool('is_daily_reminder_on') ?? false;
+    final bool effectiveReminder = hasPermission && savedReminder;
+    if (!hasPermission && savedReminder) {
+      await prefs.setBool('is_daily_reminder_on', false);
+    }
+    if (hasPermission) {
+      await NotificationService().rescheduleRandomStudyReminders(
+        globalLanguage.value,
+      );
+    }
+    if (!mounted) return;
     setState(() {
-      _isReminderOn = prefs.getBool('is_daily_reminder_on') ?? false;
+      _isReminderOn = effectiveReminder;
       _isLoading = false;
     });
   }
 
   Future<void> _toggleReminder(bool value) async {
-    setState(() {
-      _isReminderOn = value;
-    });
     final prefs = await SharedPreferences.getInstance();
-    await prefs.setBool('is_daily_reminder_on', value);
-    await LocalRepository.queueAction('is_daily_reminder_on', value);
 
     if (value) {
-      final granted = await NotificationService().requestPermissions();
+      final bool granted = await NotificationService().requestPermissions();
+      if (!granted) {
+        if (mounted) {
+          setState(() {
+            _isReminderOn = false;
+          });
+          AppSnackbar.showWarning(
+            context,
+            AppLocalizations.notificationPermissionDeniedGuide(),
+          );
+        }
+        await prefs.setBool('is_daily_reminder_on', false);
+        await LocalRepository.queueAction('is_daily_reminder_on', false);
+        await NotificationService().cancelDailyStudyReminderOnly();
+        return;
+      }
+
+      if (mounted) {
+        setState(() {
+          _isReminderOn = true;
+        });
+      }
+      await prefs.setBool('is_daily_reminder_on', true);
+      await LocalRepository.queueAction('is_daily_reminder_on', true);
       await NotificationService().scheduleDailyStudyReminder(
         globalLanguage.value,
       );
       if (mounted) {
-        if (granted) {
-          final timeStr = globalReminderTime.value.format(context);
-          AppSnackbar.showSuccess(
-            context,
-            _t(
-              "Daily reminder activated for $timeStr!",
-              "Pengingat harian berhasil diaktifkan untuk jam $timeStr!",
-            ),
-          );
-        } else {
-          AppSnackbar.showError(
-            context,
-            _t(
-              "Notification permission denied.",
-              "Izin notifikasi ditolak.",
-            ),
-          );
-        }
+        final timeStr = globalReminderTime.value.format(context);
+        AppSnackbar.showSuccess(
+          context,
+          _t(
+            "Daily reminder activated for $timeStr!",
+            "Pengingat harian berhasil diaktifkan untuk jam $timeStr!",
+          ),
+        );
       }
     } else {
-      await NotificationService().cancelAll();
+      if (mounted) {
+        setState(() {
+          _isReminderOn = false;
+        });
+      }
+      await prefs.setBool('is_daily_reminder_on', false);
+      await LocalRepository.queueAction('is_daily_reminder_on', false);
+      await NotificationService().cancelDailyStudyReminderOnly();
+      await NotificationService().rescheduleRandomStudyReminders(
+        globalLanguage.value,
+        force: true,
+      );
       if (mounted) {
         AppSnackbar.showSuccess(
           context,
@@ -153,6 +202,11 @@ class _NotificationsScreenState extends State<NotificationsScreen> {
         await NotificationService().scheduleDailyStudyReminder(
           globalLanguage.value,
         );
+      } else {
+        await NotificationService().rescheduleRandomStudyReminders(
+          globalLanguage.value,
+          force: true,
+        );
       }
     }
   }
@@ -163,6 +217,9 @@ class _NotificationsScreenState extends State<NotificationsScreen> {
       await NotificationService().showTestNotification();
     } else {
       if (mounted) {
+        setState(() {
+          _isReminderOn = false;
+        });
         AppSnackbar.showError(
           context,
           _t("Notification permission denied.", "Izin notifikasi ditolak."),
@@ -183,253 +240,367 @@ class _NotificationsScreenState extends State<NotificationsScreen> {
         return ValueListenableBuilder<String>(
           valueListenable: globalLanguage,
           builder: (context, lang, _) {
-            final Color bgColor =
-                isDark ? AppColors.backgroundDark : AppColors.backgroundLight;
-            final Color textColor =
-                isDark ? AppColors.textPrimaryDark : AppColors.textPrimaryLight;
-            final Color subTextColor = isDark
-                ? AppColors.textSecondaryDark
-                : AppColors.textSecondaryLight;
-            final Color borderColor =
-                isDark ? AppColors.borderDark : AppColors.borderLight;
-            final Color primaryColor =
-                isDark ? AppColors.primaryDark : AppColors.primaryLight;
-            final Color secondaryColor =
-                isDark ? AppColors.secondaryDark : AppColors.secondaryLight;
+            return ValueListenableBuilder<bool>(
+              valueListenable: NotificationService().isPermissionGranted,
+              builder: (context, isPermissionGranted, _) {
+                final Color bgColor = isDark
+                    ? AppColors.backgroundDark
+                    : AppColors.backgroundLight;
+                final Color textColor = isDark
+                    ? AppColors.textPrimaryDark
+                    : AppColors.textPrimaryLight;
+                final Color subTextColor = isDark
+                    ? AppColors.textSecondaryDark
+                    : AppColors.textSecondaryLight;
+                final Color borderColor =
+                    isDark ? AppColors.borderDark : AppColors.borderLight;
+                final Color primaryColor =
+                    isDark ? AppColors.primaryDark : AppColors.primaryLight;
+                final Color secondaryColor =
+                    isDark ? AppColors.secondaryDark : AppColors.secondaryLight;
+                final bool effectiveReminderOn =
+                    isPermissionGranted && _isReminderOn;
 
-            return Scaffold(
-              backgroundColor: bgColor,
-              appBar: AppBar(
-                backgroundColor: bgColor,
-                elevation: 0,
-                centerTitle: true,
-                leading: IconButton(
-                  icon: Icon(Icons.arrow_back_ios_rounded, color: textColor),
-                  onPressed: () => Navigator.pop(context),
-                ),
-                title: Text(
-                  _t("Notifications", "Notifikasi"),
-                  style: AppTextStyles.titleLarge.copyWith(
-                    color: textColor,
-                    fontWeight: FontWeight.w900,
+                return Scaffold(
+                  backgroundColor: bgColor,
+                  appBar: AppBar(
+                    backgroundColor: bgColor,
+                    elevation: 0,
+                    centerTitle: true,
+                    leading: IconButton(
+                      icon: Icon(Icons.arrow_back_ios_rounded, color: textColor),
+                      onPressed: () => Navigator.pop(context),
+                    ),
+                    title: Text(
+                      _t("Notifications", "Notifikasi"),
+                      style: AppTextStyles.titleLarge.copyWith(
+                        color: textColor,
+                        fontWeight: FontWeight.w900,
+                      ),
+                    ),
                   ),
-                ),
-              ),
-              body: SafeArea(
-                bottom: true,
-                child: _isLoading
-                    ? Center(
-                        child: CircularProgressIndicator(color: primaryColor),
-                      )
-                    : ListView(
-                        physics: const BouncingScrollPhysics(),
-                        padding: EdgeInsets.fromLTRB(
-                          AppSpacing.xl,
-                          AppSpacing.xl,
-                          AppSpacing.xl,
-                          MediaQuery.of(context).padding.bottom + AppSpacing.xl,
-                        ),
-                        children: [
-                          Text(
-                            _t("STUDY REMINDERS", "PENGINGAT BELAJAR"),
-                            style: AppTextStyles.labelLarge.copyWith(
-                              color: subTextColor,
-                              letterSpacing: 1.5,
+                  body: SafeArea(
+                    bottom: true,
+                    child: _isLoading
+                        ? Center(
+                            child: CircularProgressIndicator(
+                              color: primaryColor,
                             ),
-                          ),
-                          const SizedBox(height: AppSpacing.sm),
-                          AppCard(
-                            padding: EdgeInsets.zero,
-                            child: Column(
-                              children: [
-                                SwitchListTile(
+                          )
+                        : ListView(
+                            physics: const BouncingScrollPhysics(),
+                            padding: EdgeInsets.fromLTRB(
+                              AppSpacing.xl,
+                              AppSpacing.xl,
+                              AppSpacing.xl,
+                              MediaQuery.of(context).padding.bottom +
+                                  AppSpacing.xl,
+                            ),
+                            children: [
+                              Text(
+                                _t("STUDY REMINDERS", "PENGINGAT BELAJAR"),
+                                style: AppTextStyles.labelLarge.copyWith(
+                                  color: subTextColor,
+                                  letterSpacing: 1.5,
+                                ),
+                              ),
+                              const SizedBox(height: AppSpacing.sm),
+                              AppCard(
+                                padding: EdgeInsets.zero,
+                                child: Column(
+                                  children: [
+                                    SwitchListTile(
+                                      contentPadding:
+                                          const EdgeInsets.symmetric(
+                                        horizontal: AppSpacing.lg,
+                                        vertical: AppSpacing.xs,
+                                      ),
+                                      activeThumbColor: Colors.white,
+                                      activeTrackColor: primaryColor,
+                                      inactiveThumbColor: subTextColor,
+                                      inactiveTrackColor: isDark
+                                          ? AppColors.surfaceVariantDark
+                                          : AppColors.surfaceVariantLight,
+                                      value: effectiveReminderOn,
+                                      onChanged: isPermissionGranted
+                                          ? _toggleReminder
+                                          : null,
+                                      title: Text(
+                                        _t(
+                                          "Daily Reminder",
+                                          "Pengingat Harian",
+                                        ),
+                                        style: AppTextStyles.titleMedium
+                                            .copyWith(
+                                          fontWeight: FontWeight.w800,
+                                          color: isPermissionGranted
+                                              ? textColor
+                                              : subTextColor.withValues(
+                                                  alpha: 0.7,
+                                                ),
+                                        ),
+                                      ),
+                                      subtitle: Text(
+                                        _t(
+                                          "Get notified to maintain your streak",
+                                          "Dapatkan notifikasi agar streak tetap terjaga",
+                                        ),
+                                        style:
+                                            AppTextStyles.bodyMedium.copyWith(
+                                          fontSize: 12,
+                                          color: subTextColor,
+                                        ),
+                                      ),
+                                      secondary: Container(
+                                        padding:
+                                            const EdgeInsets.all(AppSpacing.sm),
+                                        decoration: BoxDecoration(
+                                          color: (effectiveReminderOn
+                                                  ? primaryColor
+                                                  : subTextColor)
+                                              .withValues(alpha: 0.12),
+                                          shape: BoxShape.circle,
+                                        ),
+                                        child: Icon(
+                                          Icons.notifications_active_rounded,
+                                          color: effectiveReminderOn
+                                              ? primaryColor
+                                              : subTextColor,
+                                          size: 22,
+                                        ),
+                                      ),
+                                    ),
+                                    if (effectiveReminderOn) ...[
+                                      Divider(
+                                        height: 1,
+                                        color: borderColor,
+                                        indent: 70,
+                                      ),
+                                      ValueListenableBuilder<TimeOfDay>(
+                                        valueListenable: globalReminderTime,
+                                        builder: (context, time, _) {
+                                          return ListTile(
+                                            contentPadding:
+                                                const EdgeInsets.symmetric(
+                                              horizontal: AppSpacing.lg,
+                                              vertical: 4,
+                                            ),
+                                            leading: Container(
+                                              padding: const EdgeInsets.all(
+                                                AppSpacing.sm,
+                                              ),
+                                              decoration: BoxDecoration(
+                                                color: primaryColor.withValues(
+                                                  alpha: 0.12,
+                                                ),
+                                                shape: BoxShape.circle,
+                                              ),
+                                              child: Icon(
+                                                Icons.access_time_rounded,
+                                                color: primaryColor,
+                                                size: 22,
+                                              ),
+                                            ),
+                                            title: Text(
+                                              _t(
+                                                "Reminder Time",
+                                                "Waktu Pengingat",
+                                              ),
+                                              style: AppTextStyles.titleMedium
+                                                  .copyWith(
+                                                fontWeight: FontWeight.w800,
+                                                color: textColor,
+                                              ),
+                                            ),
+                                            trailing: Row(
+                                              mainAxisSize: MainAxisSize.min,
+                                              children: [
+                                                Text(
+                                                  time.format(context),
+                                                  style: AppTextStyles
+                                                      .bodyMedium
+                                                      .copyWith(
+                                                    fontWeight: FontWeight.bold,
+                                                    color: subTextColor,
+                                                  ),
+                                                ),
+                                                const SizedBox(
+                                                  width: AppSpacing.xs,
+                                                ),
+                                                Icon(
+                                                  Icons
+                                                      .arrow_forward_ios_rounded,
+                                                  size: 14,
+                                                  color: subTextColor,
+                                                ),
+                                              ],
+                                            ),
+                                            onTap: _selectTime,
+                                          );
+                                        },
+                                      ),
+                                    ],
+                                  ],
+                                ),
+                              ),
+                              const SizedBox(height: AppSpacing.md),
+                              AppCard(
+                                padding: EdgeInsets.zero,
+                                child: ListTile(
+                                  enabled: isPermissionGranted,
                                   contentPadding: const EdgeInsets.symmetric(
                                     horizontal: AppSpacing.lg,
                                     vertical: AppSpacing.xs,
                                   ),
-                                  activeThumbColor: Colors.white,
-                                  activeTrackColor: primaryColor,
-                                  inactiveThumbColor: subTextColor,
-                                  inactiveTrackColor: isDark
-                                      ? AppColors.surfaceVariantDark
-                                      : AppColors.surfaceVariantLight,
-                                  value: _isReminderOn,
-                                  onChanged: _toggleReminder,
+                                  onTap: isPermissionGranted
+                                      ? _sendTestNotification
+                                      : null,
                                   title: Text(
-                                    _t("Daily Reminder", "Pengingat Harian"),
+                                    _t(
+                                      "Test Incoming Notification",
+                                      "Test Notifikasi Masuk",
+                                    ),
                                     style: AppTextStyles.titleMedium.copyWith(
                                       fontWeight: FontWeight.w800,
-                                      color: textColor,
+                                      color: isPermissionGranted
+                                          ? textColor
+                                          : subTextColor.withValues(
+                                              alpha: 0.7,
+                                            ),
                                     ),
                                   ),
                                   subtitle: Text(
                                     _t(
-                                      "Get notified to maintain your streak",
-                                      "Dapatkan notifikasi agar streak tetap terjaga",
+                                      "Instantly trigger a test notification",
+                                      "Kirim notifikasi uji coba secara instan",
                                     ),
                                     style: AppTextStyles.bodyMedium.copyWith(
                                       fontSize: 12,
                                       color: subTextColor,
                                     ),
                                   ),
-                                  secondary: Container(
+                                  leading: Container(
                                     padding:
                                         const EdgeInsets.all(AppSpacing.sm),
                                     decoration: BoxDecoration(
-                                      color: (_isReminderOn
-                                              ? primaryColor
+                                      color: (isPermissionGranted
+                                              ? secondaryColor
                                               : subTextColor)
                                           .withValues(alpha: 0.12),
                                       shape: BoxShape.circle,
                                     ),
                                     child: Icon(
-                                      Icons.notifications_active_rounded,
-                                      color: _isReminderOn
-                                          ? primaryColor
+                                      Icons.send_rounded,
+                                      color: isPermissionGranted
+                                          ? secondaryColor
                                           : subTextColor,
                                       size: 22,
                                     ),
                                   ),
+                                  trailing: isPermissionGranted
+                                      ? Icon(
+                                          Icons.arrow_forward_ios_rounded,
+                                          size: 14,
+                                          color: subTextColor,
+                                        )
+                                      : null,
                                 ),
-                                if (_isReminderOn) ...[
-                                  Divider(
-                                    height: 1,
-                                    color: borderColor,
-                                    indent: 70,
-                                  ),
-                                  ValueListenableBuilder<TimeOfDay>(
-                                    valueListenable: globalReminderTime,
-                                    builder: (context, time, _) {
-                                      return ListTile(
-                                        contentPadding:
-                                            const EdgeInsets.symmetric(
-                                          horizontal: AppSpacing.lg,
-                                          vertical: 4,
-                                        ),
-                                        leading: Container(
-                                          padding: const EdgeInsets.all(
-                                            AppSpacing.sm,
-                                          ),
-                                          decoration: BoxDecoration(
-                                            color: primaryColor.withValues(
-                                              alpha: 0.12,
-                                            ),
-                                            shape: BoxShape.circle,
-                                          ),
-                                          child: Icon(
-                                            Icons.access_time_rounded,
-                                            color: primaryColor,
-                                            size: 22,
-                                          ),
-                                        ),
-                                        title: Text(
-                                          _t(
-                                            "Reminder Time",
-                                            "Waktu Pengingat",
-                                          ),
-                                          style: AppTextStyles.titleMedium
-                                              .copyWith(
-                                            fontWeight: FontWeight.w800,
-                                            color: textColor,
-                                          ),
-                                        ),
-                                        trailing: Row(
-                                          mainAxisSize: MainAxisSize.min,
-                                          children: [
-                                            Text(
-                                              time.format(context),
-                                              style: AppTextStyles.bodyMedium
-                                                  .copyWith(
-                                                fontWeight: FontWeight.bold,
-                                                color: subTextColor,
+                              ),
+                              if (kDebugMode) ...[
+                                const SizedBox(height: AppSpacing.md),
+                                AppCard(
+                                  padding: EdgeInsets.zero,
+                                  child: ListTile(
+                                    enabled: isPermissionGranted,
+                                    contentPadding: const EdgeInsets.symmetric(
+                                      horizontal: AppSpacing.lg,
+                                      vertical: AppSpacing.xs,
+                                    ),
+                                    onTap: isPermissionGranted
+                                        ? () async {
+                                            await NotificationService()
+                                                .scheduleDebugRandomReminderInTenSeconds(
+                                              globalLanguage.value,
+                                            );
+                                            if (context.mounted) {
+                                              AppSnackbar.showSuccess(
+                                                context,
+                                                AppLocalizations
+                                                    .randomReminderDebugTestScheduledSnackbar(),
+                                              );
+                                            }
+                                          }
+                                        : null,
+                                    title: Text(
+                                      AppLocalizations
+                                          .randomReminderDebugTestTitle(),
+                                      style: AppTextStyles.titleMedium.copyWith(
+                                        fontWeight: FontWeight.w800,
+                                        color: isPermissionGranted
+                                            ? textColor
+                                            : subTextColor.withValues(
+                                                alpha: 0.7,
                                               ),
-                                            ),
-                                            const SizedBox(
-                                              width: AppSpacing.xs,
-                                            ),
-                                            Icon(
-                                              Icons.arrow_forward_ios_rounded,
-                                              size: 14,
-                                              color: subTextColor,
-                                            ),
-                                          ],
-                                        ),
-                                        onTap: _selectTime,
-                                      );
-                                    },
+                                      ),
+                                    ),
+                                    subtitle: Text(
+                                      AppLocalizations
+                                          .randomReminderDebugTestSubtitle(),
+                                      style: AppTextStyles.bodyMedium.copyWith(
+                                        fontSize: 12,
+                                        color: subTextColor,
+                                      ),
+                                    ),
+                                    leading: Container(
+                                      padding:
+                                          const EdgeInsets.all(AppSpacing.sm),
+                                      decoration: BoxDecoration(
+                                        color: (isPermissionGranted
+                                                ? primaryColor
+                                                : subTextColor)
+                                            .withValues(alpha: 0.12),
+                                        shape: BoxShape.circle,
+                                      ),
+                                      child: Icon(
+                                        Icons.bug_report_outlined,
+                                        color: isPermissionGranted
+                                            ? primaryColor
+                                            : subTextColor,
+                                        size: 22,
+                                      ),
+                                    ),
+                                    trailing: isPermissionGranted
+                                        ? Icon(
+                                            Icons.arrow_forward_ios_rounded,
+                                            size: 14,
+                                            color: subTextColor,
+                                          )
+                                        : null,
                                   ),
-                                ],
+                                ),
                               ],
-                            ),
+                              const SizedBox(height: AppSpacing.xl),
+                              Padding(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: AppSpacing.md,
+                                ),
+                                child: Text(
+                                  _t(
+                                    "Customizing your reminder time helps you build a consistent learning habit.",
+                                    "Menyesuaikan waktu pengingat membantu Anda membangun kebiasaan belajar yang konsisten.",
+                                  ),
+                                  textAlign: TextAlign.center,
+                                  style: AppTextStyles.bodyMedium.copyWith(
+                                    fontSize: 12,
+                                    color: subTextColor,
+                                  ),
+                                ),
+                              ),
+                            ],
                           ),
-                          const SizedBox(height: AppSpacing.md),
-                          AppCard(
-                            padding: EdgeInsets.zero,
-                            child: ListTile(
-                              contentPadding: const EdgeInsets.symmetric(
-                                horizontal: AppSpacing.lg,
-                                vertical: AppSpacing.xs,
-                              ),
-                              onTap: _sendTestNotification,
-                              title: Text(
-                                _t(
-                                  "Test Incoming Notification",
-                                  "Test Notifikasi Masuk",
-                                ),
-                                style: AppTextStyles.titleMedium.copyWith(
-                                  fontWeight: FontWeight.w800,
-                                  color: textColor,
-                                ),
-                              ),
-                              subtitle: Text(
-                                _t(
-                                  "Instantly trigger a test notification",
-                                  "Kirim notifikasi uji coba secara instan",
-                                ),
-                                style: AppTextStyles.bodyMedium.copyWith(
-                                  fontSize: 12,
-                                  color: subTextColor,
-                                ),
-                              ),
-                              leading: Container(
-                                padding: const EdgeInsets.all(AppSpacing.sm),
-                                decoration: BoxDecoration(
-                                  color: secondaryColor.withValues(alpha: 0.12),
-                                  shape: BoxShape.circle,
-                                ),
-                                child: Icon(
-                                  Icons.send_rounded,
-                                  color: secondaryColor,
-                                  size: 22,
-                                ),
-                              ),
-                              trailing: Icon(
-                                Icons.arrow_forward_ios_rounded,
-                                size: 14,
-                                color: subTextColor,
-                              ),
-                            ),
-                          ),
-                          const SizedBox(height: AppSpacing.xl),
-                          Padding(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: AppSpacing.md,
-                            ),
-                            child: Text(
-                              _t(
-                                "Customizing your reminder time helps you build a consistent learning habit.",
-                                "Menyesuaikan waktu pengingat membantu Anda membangun kebiasaan belajar yang konsisten.",
-                              ),
-                              textAlign: TextAlign.center,
-                              style: AppTextStyles.bodyMedium.copyWith(
-                                fontSize: 12,
-                                color: subTextColor,
-                              ),
-                            ),
-                          ),
-                        ],
-                      ),
-              ),
+                  ),
+                );
+              },
             );
           },
         );
