@@ -10,8 +10,11 @@ import '../../core/widgets/app_badge.dart';
 import '../../core/widgets/app_button.dart';
 import '../../core/widgets/app_card.dart';
 import '../../core/widgets/app_progress_bar.dart';
+import '../../data/simulation/exam_config.dart';
+import '../../data/simulation/simulation_models.dart';
 import '../../data/simulation_data.dart';
 import '../../widgets/rounded_mochi_asset.dart';
+import 'simulation_history_codec.dart';
 import 'simulation_review_screen.dart';
 
 /// Strength / focus tag assigned to each section in [SectionScoreTile].
@@ -22,11 +25,22 @@ enum SectionStrengthTag {
 }
 
 /// Pure, testable analytics helper for [SimulationResultScreen].
+///
+/// Defaults to JLPT N5 v2 (`maxScore = 120`, `passTarget = 54`, `50 + 70`),
+/// while also supporting legacy v1 (`180`, `80`, `60 + 120`) when inspecting
+/// older history records.
 class SimulationResultAnalytics {
-  static const int maxScore = 180;
-  static const int passTarget = 80;
-  static const int maxLangPoints = 60;
-  static const int maxReadPoints = 120;
+  static const int maxScore = ExamConfig.maxScore; // 120
+  static const int passTarget = ExamConfig.passingScore; // 54
+  static const int maxLangPoints = ExamConfig.part1MaxPoints; // 50
+  static const int maxReadPoints = ExamConfig.part2MaxPoints; // 70
+
+  final int formatVersion;
+  final int maxScoreLimit;
+  final int passTargetLimit;
+  final int maxPart1Points;
+  final int maxPart2Points;
+  final int durationLimitMinutes;
 
   final int totalScore;
   final bool isPassed;
@@ -46,7 +60,15 @@ class SimulationResultAnalytics {
   final int accuracyPercent;
   final int? previousScoreDelta;
 
+  bool get isLegacyFormat => formatVersion <= ExamConfig.legacyFormatVersion;
+
   const SimulationResultAnalytics({
+    this.formatVersion = ExamConfig.currentFormatVersion,
+    this.maxScoreLimit = maxScore,
+    this.passTargetLimit = passTarget,
+    this.maxPart1Points = maxLangPoints,
+    this.maxPart2Points = maxReadPoints,
+    this.durationLimitMinutes = 60,
     required this.totalScore,
     required this.isPassed,
     required this.gapToPass,
@@ -66,8 +88,8 @@ class SimulationResultAnalytics {
     required this.previousScoreDelta,
   });
 
-  /// Computes the exact passing percentage from [passTarget] and [maxScore]
-  /// (80 / 180 = 44.444...% -> 44.4%), fixing the hardcoded 44.5% bug.
+  /// Computes the exact passing percentage from [target] and [max]
+  /// (54 / 120 = 45.0%; legacy 80 / 180 = 44.4%).
   static double computePassThresholdPercent({
     int target = passTarget,
     int max = maxScore,
@@ -77,7 +99,7 @@ class SimulationResultAnalytics {
     return (raw * 10).round() / 10.0;
   }
 
-  /// Formats the computed passing threshold percentage to 1 decimal place ('44.4').
+  /// Formats the computed passing threshold percentage to 1 decimal place.
   static String formatPassThresholdPercent({
     int target = passTarget,
     int max = maxScore,
@@ -86,20 +108,28 @@ class SimulationResultAnalytics {
         .toStringAsFixed(1);
   }
 
-  /// Computes remaining points needed to reach [passTarget] (80).
-  static int computeGapToPass(num score, {int target = passTarget}) {
-    final int pts = score.round().clamp(0, maxScore);
+  /// Computes remaining points needed to reach [target].
+  static int computeGapToPass(
+    num score, {
+    int target = passTarget,
+    int max = maxScore,
+  }) {
+    final int pts = score.round().clamp(0, max);
     return math.max(0, target - pts);
   }
 
-  /// Computes letter grade consistently with the 80/180 (44.44%) pass threshold.
-  static String computeGrade(num score) {
-    final int pts = score.round().clamp(0, maxScore);
-    final double percent = (pts / maxScore) * 100.0;
+  /// Computes letter grade consistently with the active format pass threshold.
+  static String computeGrade(
+    num score, {
+    int target = passTarget,
+    int max = maxScore,
+  }) {
+    final int pts = score.round().clamp(0, max);
+    final double percent = max > 0 ? (pts / max) * 100.0 : 0.0;
     if (percent >= 90.0) return 'S';
     if (percent >= 80.0) return 'A';
     if (percent >= 70.0) return 'B';
-    if (pts >= passTarget) return 'C';
+    if (pts >= target) return 'C';
     return 'D';
   }
 
@@ -108,8 +138,8 @@ class SimulationResultAnalytics {
   static (SectionStrengthTag, SectionStrengthTag) evaluateSectionTags({
     required double langRatio,
     required double readRatio,
+    double passRatio = passTarget / maxScore,
   }) {
-    const double passRatio = passTarget / maxScore; // ~0.4444
     final double diff = (langRatio - readRatio).abs();
 
     if (diff >= 0.05) {
@@ -126,26 +156,31 @@ class SimulationResultAnalytics {
       }
     }
 
-    // Ratios are within 5% of each other
     if (langRatio < passRatio && readRatio < passRatio) {
       return (
         SectionStrengthTag.needsPractice,
         SectionStrengthTag.needsPractice,
       );
     }
-    return (SectionStrengthTag.strongest, SectionStrengthTag. balanced);
+    return (SectionStrengthTag.strongest, SectionStrengthTag.balanced);
   }
 
-  /// Resolves score delta compared to the chronologically previous attempt in
-  /// [rawHistory], or returns `null` if no prior attempt exists.
+  /// Resolves score delta compared to the chronologically previous attempt
+  /// of the SAME format version (v2 compared against v2; legacy against legacy).
   static int? computePreviousScoreDelta({
     required int currentScore,
     required int currentTimeSpentSeconds,
     required List<dynamic> rawHistory,
+    int formatVersion = ExamConfig.currentFormatVersion,
   }) {
+    final bool targetIsV2 = formatVersion >= ExamConfig.currentFormatVersion;
+    final int maxPts =
+        targetIsV2 ? ExamConfig.maxScore : ExamConfig.legacyMaxScore;
+
     final List<Map<String, dynamic>> sorted = rawHistory
         .whereType<Map>()
         .map((m) => Map<String, dynamic>.from(m))
+        .where((m) => SimulationHistoryCodec.isV2Entry(m) == targetIsV2)
         .toList()
       ..sort((a, b) {
         final DateTime dateA =
@@ -160,7 +195,7 @@ class SimulationResultAnalytics {
     int matchedIndex = -1;
     for (int i = 0; i < sorted.length; i++) {
       final int itemScore =
-          ((sorted[i]['totalPoints'] as num?) ?? 0).round().clamp(0, maxScore);
+          ((sorted[i]['totalPoints'] as num?) ?? 0).round().clamp(0, maxPts);
       final int itemTime =
           (sorted[i]['timeSpentSeconds'] as num?)?.toInt() ?? -1;
       if (itemScore == currentScore && itemTime == currentTimeSpentSeconds) {
@@ -171,9 +206,8 @@ class SimulationResultAnalytics {
 
     if (matchedIndex == -1) {
       for (int i = 0; i < sorted.length; i++) {
-        final int itemScore = ((sorted[i]['totalPoints'] as num?) ?? 0)
-            .round()
-            .clamp(0, maxScore);
+        final int itemScore =
+            ((sorted[i]['totalPoints'] as num?) ?? 0).round().clamp(0, maxPts);
         if (itemScore == currentScore) {
           matchedIndex = i;
           break;
@@ -186,7 +220,7 @@ class SimulationResultAnalytics {
 
     final int prevScore = ((sorted[currentIdx + 1]['totalPoints'] as num?) ?? 0)
         .round()
-        .clamp(0, maxScore);
+        .clamp(0, maxPts);
     return currentScore - prevScore;
   }
 
@@ -200,21 +234,45 @@ class SimulationResultAnalytics {
     required int readingTotal,
     required int timeSpentSeconds,
     List<dynamic> rawHistory = const [],
+    int formatVersion = ExamConfig.currentFormatVersion,
+    int? explicitPart1Points,
+    int? explicitPart2Points,
   }) {
-    final int totalScore = totalPoints.round().clamp(0, maxScore);
+    final bool isLegacy = formatVersion <= ExamConfig.legacyFormatVersion;
+    final int maxPts =
+        isLegacy ? ExamConfig.legacyMaxScore : ExamConfig.maxScore;
+    final int targetPts =
+        isLegacy ? ExamConfig.legacyPassingScore : ExamConfig.passingScore;
+    final int maxP1 = isLegacy
+        ? ExamConfig.legacyMaxLangPoints
+        : ExamConfig.part1MaxPoints;
+    final int maxP2 = isLegacy
+        ? ExamConfig.legacyMaxReadPoints
+        : ExamConfig.part2MaxPoints;
+    final int durationLimit = isLegacy ? 50 : ExamConfig.totalMinutes;
+
+    final int totalScore = totalPoints.round().clamp(0, maxPts);
     final double langRatio =
         languageTotal > 0 ? (languageScore / languageTotal).clamp(0.0, 1.0) : 0.0;
     final double readRatio =
         readingTotal > 0 ? (readingScore / readingTotal).clamp(0.0, 1.0) : 0.0;
 
-    final int langPoints =
-        (langRatio * maxLangPoints).round().clamp(0, maxLangPoints);
-    final int readPoints =
-        (readRatio * maxReadPoints).round().clamp(0, maxReadPoints);
+    final int langPoints = explicitPart1Points != null
+        ? explicitPart1Points.clamp(0, maxP1)
+        : (isLegacy
+            ? (langRatio * maxP1).round().clamp(0, maxP1)
+            : (languageScore * ExamConfig.pointsPerQuestion).clamp(0, maxP1));
+    final int readPoints = explicitPart2Points != null
+        ? explicitPart2Points.clamp(0, maxP2)
+        : (isLegacy
+            ? (readRatio * maxP2).round().clamp(0, maxP2)
+            : (readingScore * ExamConfig.pointsPerQuestion).clamp(0, maxP2));
 
+    final double passRatio = maxPts > 0 ? targetPts / maxPts : 0.45;
     final (langTag, readTag) = evaluateSectionTags(
       langRatio: langRatio,
       readRatio: readRatio,
+      passRatio: passRatio,
     );
 
     final int totalQuestions = languageTotal + readingTotal;
@@ -223,18 +281,30 @@ class SimulationResultAnalytics {
         ? ((totalCorrect / totalQuestions) * 100).round().clamp(0, 100)
         : 0;
 
-    final int gapToPass = computeGapToPass(totalScore);
-    final int surplus = math.max(0, totalScore - passTarget);
-    final double thresholdPct = computePassThresholdPercent();
+    final int gapToPass = computeGapToPass(
+      totalScore,
+      target: targetPts,
+      max: maxPts,
+    );
+    final int surplus = math.max(0, totalScore - targetPts);
+    final double thresholdPct =
+        computePassThresholdPercent(target: targetPts, max: maxPts);
 
     return SimulationResultAnalytics(
+      formatVersion: formatVersion,
+      maxScoreLimit: maxPts,
+      passTargetLimit: targetPts,
+      maxPart1Points: maxP1,
+      maxPart2Points: maxP2,
+      durationLimitMinutes: durationLimit,
       totalScore: totalScore,
       isPassed: isPassed,
       gapToPass: gapToPass,
       surplusAboveTarget: surplus,
-      grade: computeGrade(totalScore),
+      grade: computeGrade(totalScore, target: targetPts, max: maxPts),
       passThresholdPercent: thresholdPct,
-      passThresholdPercentText: formatPassThresholdPercent(),
+      passThresholdPercentText:
+          formatPassThresholdPercent(target: targetPts, max: maxPts),
       langPoints: langPoints,
       readPoints: readPoints,
       langRatio: langRatio,
@@ -248,6 +318,7 @@ class SimulationResultAnalytics {
         currentScore: totalScore,
         currentTimeSpentSeconds: timeSpentSeconds,
         rawHistory: rawHistory,
+        formatVersion: formatVersion,
       ),
     );
   }
@@ -262,6 +333,11 @@ class SimulationResultScreen extends StatefulWidget {
   final double totalPoints;
   final bool isPassed;
   final List<int?> userAnswers;
+  final int formatVersion;
+  final int? part1Points;
+  final int? part2Points;
+  final GeneratedExam? generatedExam;
+  final Set<int>? flaggedIndices;
   final List<SimulationQuestion>? questions;
 
   const SimulationResultScreen({
@@ -274,6 +350,11 @@ class SimulationResultScreen extends StatefulWidget {
     required this.totalPoints,
     required this.isPassed,
     required this.userAnswers,
+    this.formatVersion = ExamConfig.currentFormatVersion,
+    this.part1Points,
+    this.part2Points,
+    this.generatedExam,
+    this.flaggedIndices,
     this.questions,
   });
 
@@ -312,6 +393,8 @@ class _SimulationResultScreenState extends State<SimulationResultScreen>
       MaterialPageRoute(
         builder: (context) => SimulationReviewScreen(
           userAnswers: widget.userAnswers,
+          generatedExam: widget.generatedExam,
+          flaggedIndices: widget.flaggedIndices,
           questions: widget.questions,
         ),
       ),
@@ -358,6 +441,9 @@ class _SimulationResultScreenState extends State<SimulationResultScreen>
                   readingTotal: widget.readingTotal,
                   timeSpentSeconds: widget.timeSpentSeconds,
                   rawHistory: historyList,
+                  formatVersion: widget.formatVersion,
+                  explicitPart1Points: widget.part1Points,
+                  explicitPart2Points: widget.part2Points,
                 );
 
                 return Scaffold(
@@ -472,7 +558,10 @@ class _SimulationResultScreenState extends State<SimulationResultScreen>
                                     widget.timeSpentSeconds,
                                   ),
                                   durationSubtitle: AppLocalizations
-                                      .simResultDurationSubtitle(),
+                                      .simResultDurationSubtitle(
+                                    null,
+                                    analytics.durationLimitMinutes,
+                                  ),
                                   primaryColor: primaryColor,
                                   secondaryColor: secondaryColor,
                                   textColor: textColor,
@@ -480,9 +569,19 @@ class _SimulationResultScreenState extends State<SimulationResultScreen>
                                   isDark: isDark,
                                 ),
                               ),
-                              const SizedBox(height: AppSpacing.xl),
+                              const SizedBox(height: AppSpacing.md),
 
-                              // 4. ExamActionBar (Review Answers only)
+                              // Small disclaimer: simulated estimate, not official JLPT score
+                              Text(
+                                AppLocalizations.simResultDisclaimer(),
+                                textAlign: TextAlign.center,
+                                style: AppTextStyles.labelSmall.copyWith(
+                                  color: subTextColor,
+                                ),
+                              ),
+                              const SizedBox(height: AppSpacing.lg),
+
+                              // 4. ExamActionBar (Review Answers)
                               _StaggeredSlideFade(
                                 controller: _entryController,
                                 stepIndex: 3,
@@ -508,10 +607,8 @@ class _SimulationResultScreenState extends State<SimulationResultScreen>
   }
 }
 
-/// Hero card aligned with Exam History's PerformanceSummaryCard:
-/// - Balanced 1-line header (`Passed • 合格` / `Not Passed • 不合格` on left, `Grade X` on right)
-/// - Inset score gauge block with animated ring, target `80` marker, gap + delta, and dynamic `44.4%` pass mark
-/// - Clean inset Mochi mascot encouragement banner without emojis
+/// Hero card showing Pass/Not-Passed status, animated score ring (`/120` or
+/// legacy `/180`), target marker (`54` or legacy `80`), gap/delta, and Mochi.
 class ScoreRingHero extends StatelessWidget {
   final SimulationResultAnalytics analytics;
   final bool isDark;
@@ -562,8 +659,7 @@ class ScoreRingHero extends StatelessWidget {
             : AppColors.primaryContainerLight.withValues(alpha: 0.42));
     final Color gradeColor = _resolveGradeColor(analytics.grade);
     final double scoreProgress =
-        (analytics.totalScore / SimulationResultAnalytics.maxScore)
-            .clamp(0.0, 1.0);
+        (analytics.totalScore / analytics.maxScoreLimit).clamp(0.0, 1.0);
 
     final String targetStatusText = analytics.isPassed
         ? AppLocalizations.simResultPassedAboveTarget(
@@ -588,7 +684,7 @@ class ScoreRingHero extends StatelessWidget {
       ),
       child: Column(
         children: [
-          // 1. Balanced Single Header Row: Status Badge (left) & Grade Badge (right)
+          // 1. Header Row: Status Badge + Grade / Legacy Badge
           SizedBox(
             width: double.infinity,
             child: Wrap(
@@ -606,19 +702,29 @@ class ScoreRingHero extends StatelessWidget {
                       : Icons.flag_rounded,
                   color: heroAccent,
                 ),
-                AppBadge(
-                  label: AppLocalizations.simResultGradeBadge(
-                    analytics.grade,
-                  ),
-                  icon: Icons.workspace_premium_rounded,
-                  color: gradeColor,
+                Wrap(
+                  spacing: AppSpacing.xs,
+                  children: [
+                    if (analytics.isLegacyFormat)
+                      AppBadge(
+                        label: AppLocalizations.simHistoryLegacyBadge(),
+                        color: subTextColor,
+                      ),
+                    AppBadge(
+                      label: AppLocalizations.simResultGradeBadge(
+                        analytics.grade,
+                      ),
+                      icon: Icons.workspace_premium_rounded,
+                      color: gradeColor,
+                    ),
+                  ],
                 ),
               ],
             ),
           ),
           const SizedBox(height: AppSpacing.lg),
 
-          // 2. Inset Score Gauge Block (cohesive with PerformanceSummaryCard's Best Score panel)
+          // 2. Inset Score Gauge Block
           Container(
             width: double.infinity,
             padding: const EdgeInsets.symmetric(
@@ -639,7 +745,7 @@ class ScoreRingHero extends StatelessWidget {
                 Semantics(
                   label: AppLocalizations.simResultRingSemantics(
                     analytics.totalScore,
-                    SimulationResultAnalytics.maxScore,
+                    analytics.maxScoreLimit,
                     targetStatusText,
                   ),
                   child: RepaintBoundary(
@@ -663,9 +769,9 @@ class ScoreRingHero extends StatelessWidget {
                           child: CustomPaint(
                             painter: _ScoreRingPainter(
                               progress: animatedProgress,
-                              targetRatio:
-                                  SimulationResultAnalytics.passTarget /
-                                      SimulationResultAnalytics.maxScore,
+                              targetRatio: analytics.passTargetLimit /
+                                  analytics.maxScoreLimit,
+                              targetLabel: '${analytics.passTargetLimit}',
                               activeColor: heroAccent,
                               trackColor: isDark
                                   ? AppColors.surfaceDark
@@ -689,7 +795,7 @@ class ScoreRingHero extends StatelessWidget {
                                     ),
                                   ),
                                   Text(
-                                    '/ ${SimulationResultAnalytics.maxScore}',
+                                    '/ ${analytics.maxScoreLimit}',
                                     style: AppTextStyles.titleMedium.copyWith(
                                       color: subTextColor,
                                     ),
@@ -704,8 +810,6 @@ class ScoreRingHero extends StatelessWidget {
                   ),
                 ),
                 const SizedBox(height: AppSpacing.md),
-
-                // Gap / Surplus + Score Delta Chip inline
                 Wrap(
                   alignment: WrapAlignment.center,
                   crossAxisAlignment: WrapCrossAlignment.center,
@@ -730,14 +834,12 @@ class ScoreRingHero extends StatelessWidget {
                   ],
                 ),
                 const SizedBox(height: AppSpacing.xxs),
-
-                // Clean pass mark reference line
                 FittedBox(
                   fit: BoxFit.scaleDown,
                   child: Text(
                     AppLocalizations.simResultPassMarkPill(
-                      SimulationResultAnalytics.passTarget,
-                      SimulationResultAnalytics.maxScore,
+                      analytics.passTargetLimit,
+                      analytics.maxScoreLimit,
                     ),
                     maxLines: 1,
                     style: AppTextStyles.labelSmall.copyWith(
@@ -750,7 +852,7 @@ class ScoreRingHero extends StatelessWidget {
           ),
           const SizedBox(height: AppSpacing.md),
 
-          // 3. Clean Inset Mochi Motivation Row (matching PerformanceSummaryCard)
+          // 3. Inset Mochi Motivation Row
           Container(
             width: double.infinity,
             padding: const EdgeInsets.all(AppSpacing.md),
@@ -808,10 +910,11 @@ class ScoreRingHero extends StatelessWidget {
   }
 }
 
-/// CustomPainter for the circular score gauge with a target marker at 80/180.
+/// CustomPainter for the circular score gauge with a dynamic pass target marker.
 class _ScoreRingPainter extends CustomPainter {
   final double progress;
   final double targetRatio;
+  final String targetLabel;
   final Color activeColor;
   final Color trackColor;
   final Color markerColor;
@@ -820,6 +923,7 @@ class _ScoreRingPainter extends CustomPainter {
   const _ScoreRingPainter({
     required this.progress,
     required this.targetRatio,
+    required this.targetLabel,
     required this.activeColor,
     required this.trackColor,
     required this.markerColor,
@@ -837,7 +941,6 @@ class _ScoreRingPainter extends CustomPainter {
         (math.min(size.width, size.height) / 2) - strokeWidth - 6.0;
     final Rect arcRect = Rect.fromCircle(center: center, radius: radius);
 
-    // 1. Background Track
     final Paint trackPaint = Paint()
       ..color = trackColor
       ..strokeWidth = strokeWidth
@@ -845,7 +948,6 @@ class _ScoreRingPainter extends CustomPainter {
       ..strokeCap = StrokeCap.round;
     canvas.drawCircle(center, radius, trackPaint);
 
-    // 2. Active Progress Arc
     if (progress > 0) {
       final Paint activePaint = Paint()
         ..color = activeColor
@@ -861,7 +963,6 @@ class _ScoreRingPainter extends CustomPainter {
       );
     }
 
-    // 3. Pass Target Marker Tick & "80" Label on Ring Perimeter
     final double targetAngle = startAngle + (fullSweep * targetRatio);
     final Offset innerTick = Offset(
       center.dx + (radius - (strokeWidth / 2) - 2) * math.cos(targetAngle),
@@ -879,7 +980,7 @@ class _ScoreRingPainter extends CustomPainter {
     canvas.drawLine(innerTick, outerTick, tickPaint);
 
     final TextPainter tp = TextPainter(
-      text: TextSpan(text: '80', style: labelStyle),
+      text: TextSpan(text: targetLabel, style: labelStyle),
       textDirection: TextDirection.ltr,
     )..layout();
 
@@ -897,6 +998,8 @@ class _ScoreRingPainter extends CustomPainter {
   @override
   bool shouldRepaint(covariant _ScoreRingPainter oldDelegate) {
     return oldDelegate.progress != progress ||
+        oldDelegate.targetRatio != targetRatio ||
+        oldDelegate.targetLabel != targetLabel ||
         oldDelegate.activeColor != activeColor ||
         oldDelegate.trackColor != trackColor;
   }
@@ -952,7 +1055,6 @@ class _ResultScoreDeltaChip extends StatelessWidget {
   }
 }
 
-/// Sectional Score Breakdown Card aligned with Exam History's inset surfaces.
 class _SectionalBreakdownCard extends StatelessWidget {
   final SimulationResultAnalytics analytics;
   final int languageScore;
@@ -984,6 +1086,9 @@ class _SectionalBreakdownCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final double thresholdRatio =
+        analytics.passTargetLimit / analytics.maxScoreLimit;
+
     return AppCard(
       padding: const EdgeInsets.all(AppSpacing.xl),
       borderRadius: AppSpacing.radiusXl,
@@ -1017,9 +1122,9 @@ class _SectionalBreakdownCard extends StatelessWidget {
               languageScore,
               languageTotal,
             ),
-            scoreText:
-                '${analytics.langPoints} / ${SimulationResultAnalytics.maxLangPoints}',
+            scoreText: '${analytics.langPoints} / ${analytics.maxPart1Points}',
             progress: analytics.langRatio,
+            thresholdRatio: thresholdRatio,
             tag: analytics.langTag,
             icon: Icons.translate_rounded,
             color: primaryColor,
@@ -1036,9 +1141,9 @@ class _SectionalBreakdownCard extends StatelessWidget {
               readingScore,
               readingTotal,
             ),
-            scoreText:
-                '${analytics.readPoints} / ${SimulationResultAnalytics.maxReadPoints}',
+            scoreText: '${analytics.readPoints} / ${analytics.maxPart2Points}',
             progress: analytics.readRatio,
+            thresholdRatio: thresholdRatio,
             tag: analytics.readTag,
             icon: Icons.menu_book_rounded,
             color: secondaryColor,
@@ -1054,13 +1159,12 @@ class _SectionalBreakdownCard extends StatelessWidget {
   }
 }
 
-/// Individual sectional breakdown inset tile with icon, title, right-aligned score,
-/// accuracy count + strength/weakness badge row, and progress bar with threshold tick.
 class SectionScoreTile extends StatelessWidget {
   final String title;
   final String correctCountText;
   final String scoreText;
   final double progress;
+  final double thresholdRatio;
   final SectionStrengthTag tag;
   final IconData icon;
   final Color color;
@@ -1076,6 +1180,8 @@ class SectionScoreTile extends StatelessWidget {
     required this.correctCountText,
     required this.scoreText,
     required this.progress,
+    this.thresholdRatio =
+        ExamConfig.passingScore / ExamConfig.maxScore,
     required this.tag,
     required this.icon,
     required this.color,
@@ -1111,8 +1217,6 @@ class SectionScoreTile extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final Color badgeColor = _tagColor();
-    const double thresholdRatio =
-        SimulationResultAnalytics.passTarget / SimulationResultAnalytics.maxScore;
 
     return Container(
       width: double.infinity,
@@ -1126,7 +1230,6 @@ class SectionScoreTile extends StatelessWidget {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          // Row 1: Icon + Section Title + Right-aligned Score
           Row(
             children: [
               Container(
@@ -1160,8 +1263,6 @@ class SectionScoreTile extends StatelessWidget {
             ],
           ),
           const SizedBox(height: AppSpacing.xs),
-
-          // Row 2: Correct Count (left) + Strength/Focus Badge (right)
           SizedBox(
             width: double.infinity,
             child: Wrap(
@@ -1188,8 +1289,6 @@ class SectionScoreTile extends StatelessWidget {
             ),
           ),
           const SizedBox(height: AppSpacing.sm),
-
-          // Row 3: High-contrast Progress Bar with 44.4% Target Marker
           LayoutBuilder(
             builder: (context, constraints) {
               final double width = constraints.maxWidth.isFinite
@@ -1200,26 +1299,24 @@ class SectionScoreTile extends StatelessWidget {
 
               return Stack(
                 clipBehavior: Clip.none,
-                alignment: Alignment.centerLeft,
                 children: [
                   AppProgressBar(
                     progress: progress,
-                    height: AppSpacing.xs,
+                    height: 8,
                     color: color,
-                    trackColor:
-                        isDark ? AppColors.surfaceDark : AppColors.borderLight,
-                    semanticLabel: title,
+                    trackColor: isDark
+                        ? AppColors.surfaceDark
+                        : AppColors.borderLight,
                   ),
                   Positioned(
                     left: markerLeft,
                     top: -2,
                     bottom: -2,
                     child: Container(
-                      width: 2.0,
+                      width: 2,
                       decoration: BoxDecoration(
-                        color: subTextColor.withValues(alpha: 0.7),
-                        borderRadius:
-                            BorderRadius.circular(AppSpacing.radiusPill),
+                        color: textColor.withValues(alpha: 0.65),
+                        borderRadius: BorderRadius.circular(1),
                       ),
                     ),
                   ),
@@ -1233,8 +1330,6 @@ class SectionScoreTile extends StatelessWidget {
   }
 }
 
-/// Unified 2-column metrics card for Accuracy and Time Spent, matching
-/// Exam History's clean inset + divider visual grammar.
 class _ReportMetricsCard extends StatelessWidget {
   final String accuracyLabel;
   final String accuracyValue;
@@ -1264,41 +1359,115 @@ class _ReportMetricsCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final Color dividerColor =
-        isDark ? AppColors.borderDark : AppColors.borderLight;
+    final Color insetBg =
+        isDark ? AppColors.surfaceVariantDark : AppColors.surfaceVariantLight;
 
     return AppCard(
-      padding: const EdgeInsets.all(AppSpacing.lg),
+      padding: const EdgeInsets.all(AppSpacing.md),
       borderRadius: AppSpacing.radiusXl,
       borderWidth: 1.0,
-      child: Row(
+      child: IntrinsicHeight(
+        child: Row(
+          children: [
+            Expanded(
+              child: _MetricInsetTile(
+                icon: Icons.track_changes_rounded,
+                label: accuracyLabel,
+                value: accuracyValue,
+                subtitle: accuracySubtitle,
+                color: primaryColor,
+                textColor: textColor,
+                subTextColor: subTextColor,
+                insetBg: insetBg,
+              ),
+            ),
+            const SizedBox(width: AppSpacing.sm),
+            Expanded(
+              child: _MetricInsetTile(
+                icon: Icons.timer_outlined,
+                label: durationLabel,
+                value: durationValue,
+                subtitle: durationSubtitle,
+                color: secondaryColor,
+                textColor: textColor,
+                subTextColor: subTextColor,
+                insetBg: insetBg,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _MetricInsetTile extends StatelessWidget {
+  final IconData icon;
+  final String label;
+  final String value;
+  final String subtitle;
+  final Color color;
+  final Color textColor;
+  final Color subTextColor;
+  final Color insetBg;
+
+  const _MetricInsetTile({
+    required this.icon,
+    required this.label,
+    required this.value,
+    required this.subtitle,
+    required this.color,
+    required this.textColor,
+    required this.subTextColor,
+    required this.insetBg,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.all(AppSpacing.md),
+      decoration: BoxDecoration(
+        color: insetBg,
+        borderRadius: BorderRadius.circular(AppSpacing.radiusMd),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Expanded(
-            child: _MetricColumnItem(
-              label: accuracyLabel,
-              value: accuracyValue,
-              subtitle: accuracySubtitle,
-              icon: Icons.ads_click_rounded,
-              accentColor: primaryColor,
-              textColor: textColor,
-              subTextColor: subTextColor,
+          Row(
+            children: [
+              Icon(icon, size: 16, color: color),
+              const SizedBox(width: AppSpacing.xs),
+              Expanded(
+                child: Text(
+                  label.toUpperCase(),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: AppTextStyles.labelSmall.copyWith(
+                    color: subTextColor,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: AppSpacing.xs),
+          FittedBox(
+            fit: BoxFit.scaleDown,
+            alignment: Alignment.centerLeft,
+            child: Text(
+              value,
+              style: AppTextStyles.headlineMedium.copyWith(
+                color: textColor,
+                fontWeight: FontWeight.w900,
+              ),
             ),
           ),
-          Container(
-            width: 1,
-            height: 52,
-            margin: const EdgeInsets.symmetric(horizontal: AppSpacing.md),
-            color: dividerColor,
-          ),
-          Expanded(
-            child: _MetricColumnItem(
-              label: durationLabel,
-              value: durationValue,
-              subtitle: durationSubtitle,
-              icon: Icons.timer_outlined,
-              accentColor: secondaryColor,
-              textColor: textColor,
-              subTextColor: subTextColor,
+          const SizedBox(height: 2),
+          Text(
+            subtitle,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: AppTextStyles.labelSmall.copyWith(
+              color: subTextColor,
             ),
           ),
         ],
@@ -1307,74 +1476,6 @@ class _ReportMetricsCard extends StatelessWidget {
   }
 }
 
-class _MetricColumnItem extends StatelessWidget {
-  final String label;
-  final String value;
-  final String subtitle;
-  final IconData icon;
-  final Color accentColor;
-  final Color textColor;
-  final Color subTextColor;
-
-  const _MetricColumnItem({
-    required this.label,
-    required this.value,
-    required this.subtitle,
-    required this.icon,
-    required this.accentColor,
-    required this.textColor,
-    required this.subTextColor,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Row(
-          children: [
-            Icon(icon, color: accentColor, size: AppSpacing.md),
-            const SizedBox(width: AppSpacing.xxs),
-            Expanded(
-              child: Text(
-                label.toUpperCase(),
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: AppTextStyles.labelSmall.copyWith(
-                  color: subTextColor,
-                  letterSpacing: 0.6,
-                ),
-              ),
-            ),
-          ],
-        ),
-        const SizedBox(height: AppSpacing.xs),
-        FittedBox(
-          fit: BoxFit.scaleDown,
-          alignment: Alignment.centerLeft,
-          child: Text(
-            value,
-            style: AppTextStyles.headlineMedium.copyWith(
-              color: textColor,
-              fontWeight: FontWeight.w900,
-            ),
-          ),
-        ),
-        const SizedBox(height: 2),
-        Text(
-          subtitle,
-          maxLines: 1,
-          overflow: TextOverflow.ellipsis,
-          style: AppTextStyles.labelSmall.copyWith(
-            color: subTextColor,
-          ),
-        ),
-      ],
-    );
-  }
-}
-
-/// Bottom action bar featuring the single primary 'Review Answers' button.
 class ExamActionBar extends StatelessWidget {
   final VoidCallback onReviewAnswers;
 
@@ -1387,7 +1488,7 @@ class ExamActionBar extends StatelessWidget {
   Widget build(BuildContext context) {
     return AppButton(
       label: AppLocalizations.simResultReviewAnswersCta(),
-      icon: Icons.fact_check_rounded,
+      icon: Icons.fact_check_outlined,
       onPressed: onReviewAnswers,
     );
   }
@@ -1409,19 +1510,17 @@ class _StaggeredSlideFade extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     if (reduceMotion) return child;
-
-    final double start = (stepIndex * 0.12).clamp(0.0, 0.6);
-    final double end = (start + 0.4).clamp(0.2, 1.0);
+    final double start = (stepIndex * 0.14).clamp(0.0, 0.7);
+    final double end = (start + 0.5).clamp(0.0, 1.0);
     final Animation<double> curved = CurvedAnimation(
       parent: controller,
       curve: Interval(start, end, curve: Curves.easeOutCubic),
     );
-
     return FadeTransition(
       opacity: curved,
       child: SlideTransition(
         position: Tween<Offset>(
-          begin: const Offset(0, 0.04),
+          begin: const Offset(0, 0.06),
           end: Offset.zero,
         ).animate(curved),
         child: child,

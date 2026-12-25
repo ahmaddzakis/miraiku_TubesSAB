@@ -8,18 +8,31 @@ import '../../core/theme/app_text_styles.dart';
 import '../../core/widgets/app_badge.dart';
 import '../../core/widgets/app_button.dart';
 import '../../core/widgets/app_card.dart';
+import '../../data/simulation/simulation_models.dart';
 import '../../data/simulation_data.dart';
 import 'widgets/exam_shared_widgets.dart';
 
 enum _ReviewFilter { all, wrong, correct }
 
+enum _SectionFilter { all, part1, part2 }
+
 class SimulationReviewScreen extends StatefulWidget {
   final List<int?> userAnswers;
+
+  /// V2 generated exam payload (preferred).
+  final GeneratedExam? generatedExam;
+
+  /// Optional global indices flagged during the v2 exam.
+  final Set<int>? flaggedIndices;
+
+  /// Legacy v1 question list kept for reviewing old `/180` history entries.
   final List<SimulationQuestion>? questions;
 
   const SimulationReviewScreen({
     super.key,
     required this.userAnswers,
+    this.generatedExam,
+    this.flaggedIndices,
     this.questions,
   });
 
@@ -30,24 +43,53 @@ class SimulationReviewScreen extends StatefulWidget {
 class _SimulationReviewScreenState extends State<SimulationReviewScreen> {
   int _filteredCursor = 0;
   _ReviewFilter _activeFilter = _ReviewFilter.all;
-  late final List<SimulationQuestion> _questions;
+  _SectionFilter _sectionFilter = _SectionFilter.all;
+
+  late final List<GeneratedExamQuestion>? _v2Questions;
+  late final List<SimulationQuestion> _legacyQuestions;
+
+  bool get _isV2 => _v2Questions != null;
+
+  int get _totalQuestionCount =>
+      _isV2 ? _v2Questions!.length : _legacyQuestions.length;
 
   @override
   void initState() {
     super.initState();
-    _questions = widget.questions ?? SimulationData.n5Questions;
+    _v2Questions = widget.generatedExam?.allQuestions;
+    _legacyQuestions = widget.questions ?? SimulationData.n5Questions;
   }
 
   bool _isQuestionCorrect(int originalIndex) {
-    final userAnswer = originalIndex < widget.userAnswers.length
+    final int? userAnswer = originalIndex < widget.userAnswers.length
         ? widget.userAnswers[originalIndex]
         : null;
-    return userAnswer == _questions[originalIndex].correctAnswerIndex;
+    if (_isV2) {
+      return userAnswer == _v2Questions![originalIndex].correctAnswerIndex;
+    }
+    return userAnswer == _legacyQuestions[originalIndex].correctAnswerIndex;
+  }
+
+  bool _matchesSectionFilter(int originalIndex) {
+    if (!_isV2 || _sectionFilter == _SectionFilter.all) return true;
+    final section = _v2Questions![originalIndex].section;
+    if (_sectionFilter == _SectionFilter.part1) {
+      return section == ExamSectionId.vocab;
+    }
+    return section == ExamSectionId.grammarReading;
+  }
+
+  List<int> get _sectionIndices {
+    final List<int> indices = [];
+    for (int i = 0; i < _totalQuestionCount; i++) {
+      if (_matchesSectionFilter(i)) indices.add(i);
+    }
+    return indices;
   }
 
   List<int> get _filteredIndices {
     final List<int> indices = [];
-    for (int i = 0; i < _questions.length; i++) {
+    for (final i in _sectionIndices) {
       final bool correct = _isQuestionCorrect(i);
       if (_activeFilter == _ReviewFilter.all ||
           (_activeFilter == _ReviewFilter.correct && correct) ||
@@ -62,6 +104,14 @@ class _SimulationReviewScreenState extends State<SimulationReviewScreen> {
     if (_activeFilter == filter) return;
     setState(() {
       _activeFilter = filter;
+      _filteredCursor = 0;
+    });
+  }
+
+  void _setSectionFilter(_SectionFilter section) {
+    if (_sectionFilter == section) return;
+    setState(() {
+      _sectionFilter = section;
       _filteredCursor = 0;
     });
   }
@@ -87,16 +137,23 @@ class _SimulationReviewScreenState extends State<SimulationReviewScreen> {
             final Color errorColor =
                 isDark ? AppColors.errorDark : AppColors.errorLight;
 
+            final List<int> sectionScoped = _sectionIndices;
             int totalCorrect = 0;
-            for (int i = 0; i < _questions.length; i++) {
+            for (final i in sectionScoped) {
               if (_isQuestionCorrect(i)) totalCorrect++;
             }
-            final int totalWrong = _questions.length - totalCorrect;
+            final int totalWrong = sectionScoped.length - totalCorrect;
 
             final List<int> visibleIndices = _filteredIndices;
             final int safeCursor = visibleIndices.isEmpty
                 ? 0
                 : _filteredCursor.clamp(0, visibleIndices.length - 1);
+
+            final Set<int> visibleFlaggedPositions = {
+              if (widget.flaggedIndices != null)
+                for (int i = 0; i < visibleIndices.length; i++)
+                  if (widget.flaggedIndices!.contains(visibleIndices[i])) i,
+            };
 
             return Scaffold(
               backgroundColor: bgColor,
@@ -135,7 +192,7 @@ class _SimulationReviewScreenState extends State<SimulationReviewScreen> {
                   ),
                   child: Column(
                     children: [
-                      // 1. Filter Chips & Horizontal Question Number Strip
+                      // 1. Section Group Tabs (v2) + Status Filter Chips + Strip
                       Padding(
                         padding: const EdgeInsets.symmetric(
                           horizontal: AppSpacing.xl,
@@ -143,12 +200,59 @@ class _SimulationReviewScreenState extends State<SimulationReviewScreen> {
                         ),
                         child: Column(
                           children: [
+                            if (_isV2) ...[
+                              Row(
+                                children: [
+                                  Expanded(
+                                    child: _buildFilterChip(
+                                      label: AppLocalizations
+                                          .simReviewSectionAll(),
+                                      isSelected:
+                                          _sectionFilter == _SectionFilter.all,
+                                      activeColor: primaryColor,
+                                      isDark: isDark,
+                                      onTap: () =>
+                                          _setSectionFilter(_SectionFilter.all),
+                                    ),
+                                  ),
+                                  const SizedBox(width: AppSpacing.xs),
+                                  Expanded(
+                                    child: _buildFilterChip(
+                                      label: AppLocalizations
+                                          .simReviewSectionPart1(),
+                                      isSelected: _sectionFilter ==
+                                          _SectionFilter.part1,
+                                      activeColor: primaryColor,
+                                      isDark: isDark,
+                                      onTap: () => _setSectionFilter(
+                                        _SectionFilter.part1,
+                                      ),
+                                    ),
+                                  ),
+                                  const SizedBox(width: AppSpacing.xs),
+                                  Expanded(
+                                    child: _buildFilterChip(
+                                      label: AppLocalizations
+                                          .simReviewSectionPart2(),
+                                      isSelected: _sectionFilter ==
+                                          _SectionFilter.part2,
+                                      activeColor: secondaryColor,
+                                      isDark: isDark,
+                                      onTap: () => _setSectionFilter(
+                                        _SectionFilter.part2,
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                              const SizedBox(height: AppSpacing.xs),
+                            ],
                             Row(
                               children: [
                                 Expanded(
                                   child: _buildFilterChip(
                                     label: AppLocalizations.simReviewFilterAll(
-                                      _questions.length,
+                                      sectionScoped.length,
                                     ),
                                     isSelected:
                                         _activeFilter == _ReviewFilter.all,
@@ -209,6 +313,7 @@ class _SimulationReviewScreenState extends State<SimulationReviewScreen> {
                                 correctStates: visibleIndices
                                     .map(_isQuestionCorrect)
                                     .toList(),
+                                flaggedIndices: visibleFlaggedPositions,
                                 isDark: isDark,
                                 onTapItem: (idx) =>
                                     setState(() => _filteredCursor = idx),
@@ -225,14 +330,23 @@ class _SimulationReviewScreenState extends State<SimulationReviewScreen> {
                                 isDark: isDark,
                                 primaryColor: primaryColor,
                               )
-                            : _buildQuestionReviewContent(
-                                originalIndex: visibleIndices[safeCursor],
-                                isDark: isDark,
-                                primaryColor: primaryColor,
-                                secondaryColor: secondaryColor,
-                                successColor: successColor,
-                                errorColor: errorColor,
-                              ),
+                            : _isV2
+                                ? _buildV2QuestionReviewContent(
+                                    originalIndex: visibleIndices[safeCursor],
+                                    isDark: isDark,
+                                    primaryColor: primaryColor,
+                                    secondaryColor: secondaryColor,
+                                    successColor: successColor,
+                                    errorColor: errorColor,
+                                  )
+                                : _buildLegacyQuestionReviewContent(
+                                    originalIndex: visibleIndices[safeCursor],
+                                    isDark: isDark,
+                                    primaryColor: primaryColor,
+                                    secondaryColor: secondaryColor,
+                                    successColor: successColor,
+                                    errorColor: errorColor,
+                                  ),
                       ),
 
                       // 3. Bottom Navigation Bar
@@ -385,7 +499,13 @@ class _SimulationReviewScreenState extends State<SimulationReviewScreen> {
               AppButton(
                 label: AppLocalizations.simReviewShowAllCta(),
                 expand: false,
-                onPressed: () => _setFilter(_ReviewFilter.all),
+                onPressed: () {
+                  setState(() {
+                    _activeFilter = _ReviewFilter.all;
+                    _sectionFilter = _SectionFilter.all;
+                    _filteredCursor = 0;
+                  });
+                },
               ),
             ],
           ),
@@ -394,7 +514,7 @@ class _SimulationReviewScreenState extends State<SimulationReviewScreen> {
     );
   }
 
-  Widget _buildQuestionReviewContent({
+  Widget _buildV2QuestionReviewContent({
     required int originalIndex,
     required bool isDark,
     required Color primaryColor,
@@ -402,7 +522,103 @@ class _SimulationReviewScreenState extends State<SimulationReviewScreen> {
     required Color successColor,
     required Color errorColor,
   }) {
-    final question = _questions[originalIndex];
+    final GeneratedExamQuestion item = _v2Questions![originalIndex];
+    final ExamQuestion q = item.question;
+    final ExamPassage? passage = widget.generatedExam?.passageFor(item);
+    final bool isPart2 = q.section == ExamSectionId.grammarReading;
+    final Color sectionColor = isPart2 ? secondaryColor : primaryColor;
+    final int? userAnswer = originalIndex < widget.userAnswers.length
+        ? widget.userAnswers[originalIndex]
+        : null;
+    final bool isCorrect = userAnswer == item.correctAnswerIndex;
+    final bool isEn = globalLanguage.value == 'en';
+
+    return SingleChildScrollView(
+      key: ValueKey<int>(originalIndex),
+      physics: const BouncingScrollPhysics(),
+      padding: const EdgeInsets.all(AppSpacing.xl),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          if (passage != null) ...[
+            ExamPassageCard(
+              passage: passage,
+              headerLabel: passage.infoTable != null
+                  ? AppLocalizations.simInfoCardHeader()
+                  : AppLocalizations.simPassageCardHeader(),
+              accentColor: sectionColor,
+              isDark: isDark,
+              activeBlankNumber: q.type == ExamQuestionType.textGrammar
+                  ? q.passageOrder
+                  : null,
+            ),
+            const SizedBox(height: AppSpacing.md),
+          ],
+          ExamQuestionCardV2(
+            questionNumber: originalIndex + 1,
+            question: q,
+            typeLabel:
+                AppLocalizations.simQuestionTypeShortLabel(q.type.storageKey),
+            accentColor: sectionColor,
+            isDark: isDark,
+            starHintText: q.starSentence != null
+                ? AppLocalizations.simStarInstructionHint()
+                : null,
+            trailingWidget: AppBadge(
+              label: isCorrect
+                  ? AppLocalizations.simReviewStatusCorrect()
+                  : AppLocalizations.simReviewStatusWrong(),
+              icon: isCorrect
+                  ? Icons.check_circle_rounded
+                  : Icons.cancel_rounded,
+              color: isCorrect ? successColor : errorColor,
+            ),
+          ),
+          const SizedBox(height: AppSpacing.lg),
+          ...List.generate(item.shuffledOptions.length, (index) {
+            final bool isCorrectOption = index == item.correctAnswerIndex;
+            final bool isUserSelected = index == userAnswer;
+
+            String? statusTag;
+            if (isCorrectOption) {
+              statusTag = isUserSelected
+                  ? AppLocalizations.simReviewTagYourAnswer()
+                  : AppLocalizations.simReviewTagCorrectAnswer();
+            } else if (isUserSelected && !isCorrectOption) {
+              statusTag = AppLocalizations.simReviewTagYourChoice();
+            }
+
+            return AnswerOptionTile(
+              mode: ExamDisplayMode.review,
+              index: index,
+              text: item.shuffledOptions[index],
+              isDark: isDark,
+              isSelected: isUserSelected,
+              isCorrectOption: isCorrectOption,
+              reviewStatusTag: statusTag,
+            );
+          }),
+          const SizedBox(height: AppSpacing.md),
+          _buildExplanationCard(
+            explanation: q.explanationForLocale(isEn),
+            isDark: isDark,
+            primaryColor: primaryColor,
+          ),
+          const SizedBox(height: AppSpacing.xxl),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildLegacyQuestionReviewContent({
+    required int originalIndex,
+    required bool isDark,
+    required Color primaryColor,
+    required Color secondaryColor,
+    required Color successColor,
+    required Color errorColor,
+  }) {
+    final question = _legacyQuestions[originalIndex];
     final bool isReading = question.section == 'Reading';
     final Color sectionColor = isReading ? secondaryColor : primaryColor;
     final int? userAnswer = originalIndex < widget.userAnswers.length
@@ -417,7 +633,6 @@ class _SimulationReviewScreenState extends State<SimulationReviewScreen> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          // Question & Passage Card (shared, Wrap prevents badge ellipsis)
           ExamQuestionCard(
             questionNumber: originalIndex + 1,
             question: question,
@@ -437,8 +652,6 @@ class _SimulationReviewScreenState extends State<SimulationReviewScreen> {
             ),
           ),
           const SizedBox(height: AppSpacing.lg),
-
-          // Options Comparison List (shared)
           ...List.generate(question.options.length, (index) {
             final bool isCorrectOption = index == question.correctAnswerIndex;
             final bool isUserSelected = index == userAnswer;
@@ -462,70 +675,77 @@ class _SimulationReviewScreenState extends State<SimulationReviewScreen> {
               reviewStatusTag: statusTag,
             );
           }),
-
           const SizedBox(height: AppSpacing.md),
+          if (question.explanationId != null || question.explanationEn != null)
+            _buildExplanationCard(
+              explanation: (globalLanguage.value == 'id'
+                      ? question.explanationId
+                      : question.explanationEn) ??
+                  question.explanationId ??
+                  '',
+              isDark: isDark,
+              primaryColor: primaryColor,
+            ),
+          const SizedBox(height: AppSpacing.xxl),
+        ],
+      ),
+    );
+  }
 
-          // Study Note Explanation Box
-          if (question.explanationId != null ||
-              question.explanationEn != null) ...[
-            Container(
-              width: double.infinity,
-              padding: const EdgeInsets.all(AppSpacing.lg),
-              decoration: BoxDecoration(
-                color: isDark
-                    ? AppColors.primaryContainerDark.withValues(alpha: 0.45)
-                    : AppColors.primaryContainerLight.withValues(alpha: 0.7),
-                borderRadius: BorderRadius.circular(AppSpacing.radiusXl),
-                border: Border.all(
-                  color: primaryColor.withValues(alpha: 0.35),
-                  width: 1.5,
+  Widget _buildExplanationCard({
+    required String explanation,
+    required bool isDark,
+    required Color primaryColor,
+  }) {
+    if (explanation.trim().isEmpty) return const SizedBox.shrink();
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(AppSpacing.lg),
+      decoration: BoxDecoration(
+        color: isDark
+            ? AppColors.primaryContainerDark.withValues(alpha: 0.45)
+            : AppColors.primaryContainerLight.withValues(alpha: 0.7),
+        borderRadius: BorderRadius.circular(AppSpacing.radiusXl),
+        border: Border.all(
+          color: primaryColor.withValues(alpha: 0.35),
+          width: 1.5,
+        ),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Container(
+                padding: const EdgeInsets.all(AppSpacing.xs),
+                decoration: BoxDecoration(
+                  color: primaryColor.withValues(alpha: 0.16),
+                  borderRadius: BorderRadius.circular(AppSpacing.radiusSm),
+                ),
+                child: Icon(
+                  Icons.lightbulb_outline_rounded,
+                  size: 18,
+                  color: primaryColor,
                 ),
               ),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Row(
-                    children: [
-                      Container(
-                        padding: const EdgeInsets.all(AppSpacing.xs),
-                        decoration: BoxDecoration(
-                          color: primaryColor.withValues(alpha: 0.16),
-                          borderRadius:
-                              BorderRadius.circular(AppSpacing.radiusSm),
-                        ),
-                        child: Icon(
-                          Icons.lightbulb_outline_rounded,
-                          size: 18,
-                          color: primaryColor,
-                        ),
-                      ),
-                      const SizedBox(width: AppSpacing.xs),
-                      Expanded(
-                        child: Text(
-                          AppLocalizations.simReviewExplanationHeader(),
-                          style: AppTextStyles.labelMedium.copyWith(
-                            color: primaryColor,
-                          ),
-                        ),
-                      ),
-                    ],
+              const SizedBox(width: AppSpacing.xs),
+              Expanded(
+                child: Text(
+                  AppLocalizations.simReviewExplanationHeader(),
+                  style: AppTextStyles.labelMedium.copyWith(
+                    color: primaryColor,
                   ),
-                  const SizedBox(height: AppSpacing.sm),
-                  Text(
-                    (globalLanguage.value == 'id'
-                            ? question.explanationId
-                            : question.explanationEn) ??
-                        question.explanationId ??
-                        "",
-                    style: AppTextStyles.bodyLarge.copyWith(
-                      color: _textColor(isDark),
-                    ),
-                  ),
-                ],
+                ),
               ),
+            ],
+          ),
+          const SizedBox(height: AppSpacing.sm),
+          Text(
+            explanation,
+            style: AppTextStyles.bodyLarge.copyWith(
+              color: _textColor(isDark),
             ),
-          ],
-          const SizedBox(height: AppSpacing.xxl),
+          ),
         ],
       ),
     );

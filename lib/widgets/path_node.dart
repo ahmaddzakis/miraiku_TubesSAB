@@ -33,7 +33,10 @@ class PathNode extends StatelessWidget {
   // 🔥 DETEKSI IKON (Lebih Dinamis & Beragam)
   IconData _getContextIcon(String text) {
     final t = text.toLowerCase();
-    if (t.contains('test') || t.contains('ujian')) {
+    if (t.contains('test') ||
+        t.contains('ujian') ||
+        t.contains('quiz') ||
+        t.contains('kuis')) {
       return Icons.emoji_events_rounded;
     }
     if (t.contains('hiragana')) {
@@ -178,7 +181,9 @@ class PathNode extends StatelessWidget {
     final bool reduceMotion = MediaQuery.disableAnimationsOf(context);
     final bool isTestNode =
         title.toLowerCase().contains('test') ||
-        title.toLowerCase().contains('ujian');
+        title.toLowerCase().contains('ujian') ||
+        title.toLowerCase().contains('quiz') ||
+        title.toLowerCase().contains('kuis');
 
     Color nodeColor;
     Color borderColor;

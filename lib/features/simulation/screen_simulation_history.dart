@@ -1,5 +1,6 @@
 import 'dart:math' as math;
 import 'package:flutter/material.dart';
+
 import '../../core/game_manager.dart';
 import '../../core/localization/app_localizations.dart';
 import '../../core/theme/app_colors.dart';
@@ -10,8 +11,12 @@ import '../../core/widgets/app_badge.dart';
 import '../../core/widgets/app_button.dart';
 import '../../core/widgets/app_card.dart';
 import '../../core/widgets/app_progress_bar.dart';
+import '../../data/simulation/exam_config.dart';
+import '../../data/simulation/simulation_models.dart';
+import '../../data/simulation/simulation_scorer.dart';
 import '../../data/simulation_data.dart';
 import '../../widgets/rounded_mochi_asset.dart';
+import 'simulation_history_codec.dart';
 import 'simulation_result_screen.dart';
 
 /// Performance level tier replacing raw letter grades in the summary dashboard.
@@ -35,22 +40,34 @@ enum SimulationDateGroup {
 class SimulationHistoryEntry {
   final Map<String, dynamic> rawItem;
   final DateTime date;
+  final int formatVersion;
   final int score;
+  final int maxScore;
+  final int passingScore;
   final bool isPassed;
   final int langPoints;
+  final int part1MaxPoints;
   final int readPoints;
+  final int part2MaxPoints;
   final int timeSpentSeconds;
   final int? scoreDelta;
   final bool isBestSession;
   final SimulationDateGroup dateGroup;
 
+  bool get isLegacyFormat => formatVersion <= ExamConfig.legacyFormatVersion;
+
   const SimulationHistoryEntry({
     required this.rawItem,
     required this.date,
+    this.formatVersion = ExamConfig.currentFormatVersion,
     required this.score,
+    this.maxScore = ExamConfig.maxScore,
+    this.passingScore = ExamConfig.passingScore,
     required this.isPassed,
     required this.langPoints,
+    this.part1MaxPoints = ExamConfig.part1MaxPoints,
     required this.readPoints,
+    this.part2MaxPoints = ExamConfig.part2MaxPoints,
     required this.timeSpentSeconds,
     required this.scoreDelta,
     required this.isBestSession,
@@ -59,17 +76,26 @@ class SimulationHistoryEntry {
 }
 
 /// Pure helper class for computing derived exam history metrics (best session,
-/// gap to pass target 80, score deltas between sessions, and date grouping).
+/// gap to pass target, score deltas between same-format sessions, and date
+/// grouping).
+///
+/// Defaults to JLPT N5 v2 (`120`, target `54`, `50 + 70`). When history has
+/// both v2 and legacy v1 entries, summary stats reflect v2 only so `/120` and
+/// `/180` scales are never mixed; legacy-only histories fall back cleanly to
+/// `/180` and target `80`.
 class SimulationHistoryAnalytics {
-  static const int maxScore = 180;
-  static const int passTarget = 80;
-  static const int maxLangPoints = 60;
-  static const int maxReadPoints = 120;
+  static const int maxScore = ExamConfig.maxScore; // 120
+  static const int passTarget = ExamConfig.passingScore; // 54
+  static const int maxLangPoints = ExamConfig.part1MaxPoints; // 50
+  static const int maxReadPoints = ExamConfig.part2MaxPoints; // 70
 
   final int totalAttempts;
   final int bestScore;
   final int passRate;
   final int gapToPass;
+  final int summaryMaxScore;
+  final int summaryPassTarget;
+  final bool isLegacyOnlySummary;
   final SimulationPerformanceTier performanceTier;
   final List<int> chronologicalScores;
   final List<SimulationHistoryEntry> entriesNewestFirst;
@@ -79,25 +105,45 @@ class SimulationHistoryAnalytics {
     required this.bestScore,
     required this.passRate,
     required this.gapToPass,
+    this.summaryMaxScore = maxScore,
+    this.summaryPassTarget = passTarget,
+    this.isLegacyOnlySummary = false,
     required this.performanceTier,
     required this.chronologicalScores,
     required this.entriesNewestFirst,
   });
 
-  /// Calculates remaining points needed to reach the 80-point passing mark.
-  static int computeGapToPass(num bestScore) {
-    final int rounded = bestScore.round().clamp(0, maxScore);
-    return math.max(0, passTarget - rounded);
+  /// Calculates remaining points needed to reach [target].
+  static int computeGapToPass(
+    num bestScore, {
+    int target = passTarget,
+    int max = maxScore,
+  }) {
+    final int rounded = bestScore.round().clamp(0, max);
+    return math.max(0, target - rounded);
   }
 
-  /// Resolves supportive performance tier from best score (0..180).
-  static SimulationPerformanceTier resolveTier(num score) {
-    final int pts = score.round();
-    if (pts >= 144) return SimulationPerformanceTier.mastery;
-    if (pts >= 110) return SimulationPerformanceTier.ready;
-    if (pts >= passTarget) return SimulationPerformanceTier.passed;
-    if (pts >= 50) return SimulationPerformanceTier.almost;
-    return SimulationPerformanceTier.practice;
+  /// Resolves supportive performance tier from [score] for the given format.
+  static SimulationPerformanceTier resolveTier(
+    num score, {
+    int formatVersion = ExamConfig.currentFormatVersion,
+  }) {
+    final ExamPerformanceTier tier = SimulationScorer.resolveTier(
+      score,
+      formatVersion: formatVersion,
+    );
+    switch (tier) {
+      case ExamPerformanceTier.mastery:
+        return SimulationPerformanceTier.mastery;
+      case ExamPerformanceTier.ready:
+        return SimulationPerformanceTier.ready;
+      case ExamPerformanceTier.passed:
+        return SimulationPerformanceTier.passed;
+      case ExamPerformanceTier.almost:
+        return SimulationPerformanceTier.almost;
+      case ExamPerformanceTier.practice:
+        return SimulationPerformanceTier.practice;
+    }
   }
 
   /// Classifies a session timestamp relative to [referenceNow].
@@ -131,6 +177,9 @@ class SimulationHistoryAnalytics {
         bestScore: 0,
         passRate: 0,
         gapToPass: passTarget,
+        summaryMaxScore: maxScore,
+        summaryPassTarget: passTarget,
+        isLegacyOnlySummary: false,
         performanceTier: SimulationPerformanceTier.practice,
         chronologicalScores: [],
         entriesNewestFirst: [],
@@ -149,36 +198,87 @@ class SimulationHistoryAnalytics {
         return dateB.compareTo(dateA);
       });
 
-    int passCount = 0;
+    final bool hasAnyV2 =
+        sortedNewestFirst.any(SimulationHistoryCodec.isV2Entry);
+    final bool isLegacyOnly = !hasAnyV2;
+    final int summaryVersion = isLegacyOnly
+        ? ExamConfig.legacyFormatVersion
+        : ExamConfig.currentFormatVersion;
+    final int summaryMax =
+        isLegacyOnly ? ExamConfig.legacyMaxScore : ExamConfig.maxScore;
+    final int summaryTarget =
+        isLegacyOnly ? ExamConfig.legacyPassingScore : ExamConfig.passingScore;
+
+    int summaryPassCount = 0;
+    int summaryAttempts = 0;
     int bestScore = 0;
-    int bestIndexNewestFirst = 0;
+    int bestIndexNewestFirst = -1;
 
     final List<int> scoresNewestFirst = [];
+    final List<bool> isV2NewestFirst = [];
+    final List<int> summaryScoresNewestFirst = [];
+
     for (int i = 0; i < sortedNewestFirst.length; i++) {
       final item = sortedNewestFirst[i];
+      final bool isV2 = SimulationHistoryCodec.isV2Entry(item);
+      final int itemMax = isV2
+          ? ((item['maxScore'] as num?)?.toInt() ?? ExamConfig.maxScore)
+          : ExamConfig.legacyMaxScore;
+      final int itemPass = isV2
+          ? ((item['passingScore'] as num?)?.toInt() ?? ExamConfig.passingScore)
+          : ExamConfig.legacyPassingScore;
       final int score =
-          ((item['totalPoints'] as num?) ?? 0).round().clamp(0, maxScore);
-      final bool passed = (item['isPassed'] as bool?) ?? (score >= passTarget);
-      if (passed) passCount++;
+          ((item['totalPoints'] as num?) ?? 0).round().clamp(0, itemMax);
+      final bool passed = (item['isPassed'] as bool?) ?? (score >= itemPass);
+
       scoresNewestFirst.add(score);
-      // Tie-breaker: the newest session with the highest score is marked as best
-      if (score > bestScore || (i == 0 && bestScore == 0)) {
-        bestScore = score;
-        bestIndexNewestFirst = i;
+      isV2NewestFirst.add(isV2);
+
+      final bool includeInSummary = hasAnyV2 ? isV2 : !isV2;
+      if (includeInSummary) {
+        summaryAttempts++;
+        if (passed) summaryPassCount++;
+        summaryScoresNewestFirst.add(score);
+        if (score > bestScore ||
+            (bestIndexNewestFirst == -1 && score == 0)) {
+          bestScore = score;
+          bestIndexNewestFirst = i;
+        }
       }
     }
 
     final int totalAttempts = sortedNewestFirst.length;
-    final int passRate =
-        totalAttempts > 0 ? ((passCount / totalAttempts) * 100).round() : 0;
+    final int passRate = summaryAttempts > 0
+        ? ((summaryPassCount / summaryAttempts) * 100).round()
+        : 0;
 
     final List<SimulationHistoryEntry> entries = [];
     for (int i = 0; i < totalAttempts; i++) {
       final item = sortedNewestFirst[i];
+      final bool isV2 = isV2NewestFirst[i];
+      final int formatVersion = isV2
+          ? ((item['formatVersion'] as num?)?.toInt() ??
+              ExamConfig.currentFormatVersion)
+          : ExamConfig.legacyFormatVersion;
+      final int itemMax = isV2
+          ? ((item['maxScore'] as num?)?.toInt() ?? ExamConfig.maxScore)
+          : ExamConfig.legacyMaxScore;
+      final int itemPass = isV2
+          ? ((item['passingScore'] as num?)?.toInt() ?? ExamConfig.passingScore)
+          : ExamConfig.legacyPassingScore;
+      final int part1Max = isV2
+          ? ((item['part1MaxPoints'] as num?)?.toInt() ??
+              ExamConfig.part1MaxPoints)
+          : ExamConfig.legacyMaxLangPoints;
+      final int part2Max = isV2
+          ? ((item['part2MaxPoints'] as num?)?.toInt() ??
+              ExamConfig.part2MaxPoints)
+          : ExamConfig.legacyMaxReadPoints;
+
       final DateTime date =
           DateTime.tryParse('${item['date']}') ?? referenceNow;
       final int score = scoresNewestFirst[i];
-      final bool passed = (item['isPassed'] as bool?) ?? (score >= passTarget);
+      final bool passed = (item['isPassed'] as bool?) ?? (score >= itemPass);
 
       final int langScore = (item['languageScore'] as num?)?.toInt() ?? 0;
       final int langTotal = (item['languageTotal'] as num?)?.toInt() ?? 0;
@@ -186,29 +286,45 @@ class SimulationHistoryAnalytics {
       final int readTotal = (item['readingTotal'] as num?)?.toInt() ?? 0;
       final int timeSpent = (item['timeSpentSeconds'] as num?)?.toInt() ?? 0;
 
-      final int langPoints = langTotal > 0
-          ? ((langScore / langTotal) * maxLangPoints)
-              .round()
-              .clamp(0, maxLangPoints)
-          : 0;
-      final int readPoints = readTotal > 0
-          ? ((readScore / readTotal) * maxReadPoints)
-              .round()
-              .clamp(0, maxReadPoints)
-          : 0;
+      final int langPoints;
+      final int readPoints;
+      if (isV2) {
+        langPoints = (item['part1Points'] as num?)?.toInt().clamp(0, part1Max) ??
+            (langScore * ExamConfig.pointsPerQuestion).clamp(0, part1Max);
+        readPoints = (item['part2Points'] as num?)?.toInt().clamp(0, part2Max) ??
+            (readScore * ExamConfig.pointsPerQuestion).clamp(0, part2Max);
+      } else {
+        langPoints = langTotal > 0
+            ? ((langScore / langTotal) * part1Max).round().clamp(0, part1Max)
+            : 0;
+        readPoints = readTotal > 0
+            ? ((readScore / readTotal) * part2Max).round().clamp(0, part2Max)
+            : 0;
+      }
 
-      // Chronologically previous session is at index i + 1
-      final int? delta =
-          (i + 1 < totalAttempts) ? (score - scoresNewestFirst[i + 1]) : null;
+      // Compute score delta strictly against the most recent older attempt
+      // with the SAME format version so /120 and /180 are never mixed.
+      int? delta;
+      for (int j = i + 1; j < totalAttempts; j++) {
+        if (isV2NewestFirst[j] == isV2) {
+          delta = score - scoresNewestFirst[j];
+          break;
+        }
+      }
 
       entries.add(
         SimulationHistoryEntry(
           rawItem: item,
           date: date,
+          formatVersion: formatVersion,
           score: score,
+          maxScore: itemMax,
+          passingScore: itemPass,
           isPassed: passed,
           langPoints: langPoints,
+          part1MaxPoints: part1Max,
           readPoints: readPoints,
+          part2MaxPoints: part2Max,
           timeSpentSeconds: timeSpent,
           scoreDelta: delta,
           isBestSession: i == bestIndexNewestFirst && bestScore > 0,
@@ -218,14 +334,21 @@ class SimulationHistoryAnalytics {
     }
 
     final List<int> chronologicalScores =
-        scoresNewestFirst.reversed.toList(growable: false);
+        summaryScoresNewestFirst.reversed.toList(growable: false);
 
     return SimulationHistoryAnalytics(
       totalAttempts: totalAttempts,
       bestScore: bestScore,
       passRate: passRate,
-      gapToPass: computeGapToPass(bestScore),
-      performanceTier: resolveTier(bestScore),
+      gapToPass: computeGapToPass(
+        bestScore,
+        target: summaryTarget,
+        max: summaryMax,
+      ),
+      summaryMaxScore: summaryMax,
+      summaryPassTarget: summaryTarget,
+      isLegacyOnlySummary: isLegacyOnly,
+      performanceTier: resolveTier(bestScore, formatVersion: summaryVersion),
       chronologicalScores: chronologicalScores,
       entriesNewestFirst: entries,
     );
@@ -316,6 +439,47 @@ class _SimulationHistoryScreenState extends State<SimulationHistoryScreen>
 
   void _navigateToDetails(SimulationHistoryEntry entry) {
     final item = entry.rawItem;
+
+    if (!entry.isLegacyFormat) {
+      final GeneratedExam? reconstructedExam =
+          SimulationHistoryCodec.reconstructExamFromV2History(item);
+      final Set<int> flagged = (item['flaggedIndices'] as List?)
+              ?.whereType<num>()
+              .map((e) => e.toInt())
+              .toSet() ??
+          const <int>{};
+      final List<int?> answers = item['userAnswers'] != null
+          ? List<int?>.from(item['userAnswers'])
+          : List<int?>.filled(
+              reconstructedExam?.totalQuestions ?? ExamConfig.totalQuestions,
+              null,
+            );
+
+      Navigator.push(
+        context,
+        MaterialPageRoute(
+          builder: (context) => SimulationResultScreen(
+            languageScore: (item['languageScore'] as num?)?.toInt() ?? 0,
+            languageTotal: (item['languageTotal'] as num?)?.toInt() ??
+                ExamConfig.part1Vocab.questionCount,
+            readingScore: (item['readingScore'] as num?)?.toInt() ?? 0,
+            readingTotal: (item['readingTotal'] as num?)?.toInt() ??
+                ExamConfig.part2GrammarReading.questionCount,
+            timeSpentSeconds: entry.timeSpentSeconds,
+            totalPoints: entry.score.toDouble(),
+            isPassed: entry.isPassed,
+            userAnswers: answers,
+            formatVersion: entry.formatVersion,
+            part1Points: entry.langPoints,
+            part2Points: entry.readPoints,
+            generatedExam: reconstructedExam,
+            flaggedIndices: flagged,
+          ),
+        ),
+      );
+      return;
+    }
+
     List<SimulationQuestion>? reconstructedQuestions;
     if (item['questionIndices'] != null) {
       final indices = List<int>.from(item['questionIndices']);
@@ -339,6 +503,7 @@ class _SimulationHistoryScreenState extends State<SimulationHistoryScreen>
           userAnswers: item['userAnswers'] != null
               ? List<int?>.from(item['userAnswers'])
               : List.filled(SimulationData.n5Questions.length, null),
+          formatVersion: ExamConfig.legacyFormatVersion,
           questions: reconstructedQuestions,
         ),
       ),
@@ -452,7 +617,7 @@ class _SimulationHistoryScreenState extends State<SimulationHistoryScreen>
 
                           return _StaggeredAppear(
                             controller: _entryController,
-                            stepIndex: (index).clamp(0, 6),
+                            stepIndex: index.clamp(0, 6),
                             reduceMotion: reduceMotion,
                             child: Column(
                               crossAxisAlignment: CrossAxisAlignment.start,
@@ -589,10 +754,18 @@ class PerformanceSummaryCard extends StatelessWidget {
     if (analytics.gapToPass <= 0) {
       return AppLocalizations.simHistoryMotivationPassed();
     }
-    if (analytics.bestScore >= 50) {
-      return AppLocalizations.simHistoryMotivationAlmost(analytics.gapToPass);
+    if (analytics.performanceTier == SimulationPerformanceTier.almost) {
+      return AppLocalizations.simHistoryMotivationAlmost(
+        analytics.gapToPass,
+        null,
+        analytics.summaryPassTarget,
+      );
     }
-    return AppLocalizations.simHistoryMotivationPractice(analytics.gapToPass);
+    return AppLocalizations.simHistoryMotivationPractice(
+      analytics.gapToPass,
+      null,
+      analytics.summaryPassTarget,
+    );
   }
 
   @override
@@ -605,7 +778,7 @@ class PerformanceSummaryCard extends StatelessWidget {
         isDark ? AppColors.accentDark : AppColors.accentLight;
     final Color tierColor = _tierColor(analytics.performanceTier);
     final bool hasPassedBest =
-        analytics.bestScore >= SimulationHistoryAnalytics.passTarget;
+        analytics.bestScore >= analytics.summaryPassTarget;
     final Color heroProgressColor = hasPassedBest ? successColor : primaryColor;
     final Color cardTint = isDark
         ? AppColors.primaryContainerDark.withValues(alpha: 0.24)
@@ -669,7 +842,7 @@ class PerformanceSummaryCard extends StatelessWidget {
           ),
           const SizedBox(height: AppSpacing.lg),
 
-          // 2. Hero Best Score + Target 80 Marker Bar
+          // 2. Hero Best Score + Passing Target Marker Bar
           Container(
             width: double.infinity,
             padding: const EdgeInsets.all(AppSpacing.md),
@@ -715,7 +888,7 @@ class PerformanceSummaryCard extends StatelessWidget {
                                 ),
                               ),
                               Text(
-                                ' / ${SimulationHistoryAnalytics.maxScore}',
+                                ' / ${analytics.summaryMaxScore}',
                                 style: AppTextStyles.titleLarge.copyWith(
                                   color: subTextColor,
                                 ),
@@ -726,7 +899,9 @@ class PerformanceSummaryCard extends StatelessWidget {
                       ),
                       AppBadge(
                         label: hasPassedBest
-                            ? AppLocalizations.simHistoryTargetReached()
+                            ? AppLocalizations.simHistoryTargetReachedFor(
+                                analytics.summaryPassTarget,
+                              )
                             : AppLocalizations.simHistoryGapToPass(
                                 analytics.gapToPass,
                               ),
@@ -741,8 +916,8 @@ class PerformanceSummaryCard extends StatelessWidget {
                 const SizedBox(height: AppSpacing.sm),
                 _TargetMarkerProgressBar(
                   score: analytics.bestScore,
-                  maxScore: SimulationHistoryAnalytics.maxScore,
-                  passTarget: SimulationHistoryAnalytics.passTarget,
+                  maxScore: analytics.summaryMaxScore,
+                  passTarget: analytics.summaryPassTarget,
                   activeColor: heroProgressColor,
                   isDark: isDark,
                   subTextColor: subTextColor,
@@ -802,7 +977,7 @@ class PerformanceSummaryCard extends StatelessWidget {
   }
 }
 
-/// Progress bar with a visual vertical marker at the 80/180 passing score threshold.
+/// Progress bar with a visual vertical marker at the passing score threshold.
 class _TargetMarkerProgressBar extends StatelessWidget {
   final int score;
   final int maxScore;
@@ -822,8 +997,10 @@ class _TargetMarkerProgressBar extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final double progress = (score / maxScore).clamp(0.0, 1.0);
-    final double targetRatio = (passTarget / maxScore).clamp(0.0, 1.0);
+    final double progress =
+        maxScore > 0 ? (score / maxScore).clamp(0.0, 1.0) : 0.0;
+    final double targetRatio =
+        maxScore > 0 ? (passTarget / maxScore).clamp(0.0, 1.0) : 0.45;
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -874,7 +1051,7 @@ class _TargetMarkerProgressBar extends StatelessWidget {
               style: AppTextStyles.labelSmall.copyWith(color: subTextColor),
             ),
             Text(
-              AppLocalizations.simHistoryTargetMarkerLabel(),
+              AppLocalizations.simHistoryTargetMarkerLabelFor(passTarget),
               style: AppTextStyles.labelSmall.copyWith(color: subTextColor),
             ),
             Text(
@@ -958,11 +1135,8 @@ class _CompactSummaryStatBox extends StatelessWidget {
   }
 }
 
-/// Scannable exam history tile with a clear single hierarchy:
-/// - Large score (`63 / 180`), delta chip (`+9` / `-15`), best session crown badge
-/// - Status badge (`LULUS` green or `BELUM LULUS` warm terracotta/amber — no harsh red wall)
-/// - Date/time & duration subtitle row
-/// - Two compact labeled progress bars for Language (`60`) and Reading (`120`)
+/// Scannable exam history tile supporting both v2 (`/120`, `50 + 70`) and
+/// legacy v1 (`/180`, `60 + 120`, labeled "Format lama").
 class ExamHistoryTile extends StatelessWidget {
   final SimulationHistoryEntry entry;
   final String formattedDate;
@@ -1003,12 +1177,27 @@ class ExamHistoryTile extends StatelessWidget {
     final Color borderColor =
         isDark ? AppColors.borderDark : AppColors.borderLight;
 
+    final String part1Label = entry.isLegacyFormat
+        ? AppLocalizations.simHistoryLangBarLabel(entry.langPoints)
+        : AppLocalizations.simHistoryPart1BarLabel(
+            entry.langPoints,
+            entry.part1MaxPoints,
+          );
+    final String part2Label = entry.isLegacyFormat
+        ? AppLocalizations.simHistoryReadBarLabel(entry.readPoints)
+        : AppLocalizations.simHistoryPart2BarLabel(
+            entry.readPoints,
+            entry.part2MaxPoints,
+          );
+
     return Semantics(
       button: true,
       label: AppLocalizations.simHistoryTileSemantics(
         entry.score,
         statusLabel,
         formattedDate,
+        null,
+        entry.maxScore,
       ),
       child: AppCard(
         margin: const EdgeInsets.only(bottom: AppSpacing.md),
@@ -1022,7 +1211,7 @@ class ExamHistoryTile extends StatelessWidget {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            // 1. Top Row: Score + Delta/Best on left, Status Badge + Chevron on right
+            // 1. Top Row: Score + Delta/Best/Legacy on left, Status Badge + Chevron on right
             Row(
               crossAxisAlignment: CrossAxisAlignment.center,
               children: [
@@ -1052,7 +1241,7 @@ class ExamHistoryTile extends StatelessWidget {
                                   ),
                                 ),
                                 Text(
-                                  ' / ${SimulationHistoryAnalytics.maxScore}',
+                                  ' / ${entry.maxScore}',
                                   style: AppTextStyles.titleMedium.copyWith(
                                     color: subTextColor,
                                   ),
@@ -1072,6 +1261,15 @@ class ExamHistoryTile extends StatelessWidget {
                                     .simHistoryBestSessionBadge(),
                                 icon: Icons.emoji_events_rounded,
                                 color: accentColor,
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: AppSpacing.xs,
+                                  vertical: AppSpacing.xxs,
+                                ),
+                              ),
+                            if (entry.isLegacyFormat)
+                              AppBadge(
+                                label: AppLocalizations.simHistoryLegacyBadge(),
+                                color: subTextColor,
                                 padding: const EdgeInsets.symmetric(
                                   horizontal: AppSpacing.xs,
                                   vertical: AppSpacing.xxs,
@@ -1139,7 +1337,7 @@ class ExamHistoryTile extends StatelessWidget {
             ),
             const SizedBox(height: AppSpacing.md),
 
-            // 3. Inset Section Breakdown Box (matches PerformanceSummaryCard inner blocks)
+            // 3. Inset Section Breakdown Box
             Container(
               width: double.infinity,
               padding: const EdgeInsets.symmetric(
@@ -1154,11 +1352,11 @@ class ExamHistoryTile extends StatelessWidget {
                 children: [
                   Expanded(
                     child: _SectionMiniBar(
-                      label: AppLocalizations.simHistoryLangBarLabel(
-                        entry.langPoints,
-                      ),
-                      progress: entry.langPoints /
-                          SimulationHistoryAnalytics.maxLangPoints,
+                      label: part1Label,
+                      progress: entry.part1MaxPoints > 0
+                          ? (entry.langPoints / entry.part1MaxPoints)
+                              .clamp(0.0, 1.0)
+                          : 0.0,
                       color: primaryColor,
                       subTextColor: subTextColor,
                     ),
@@ -1173,11 +1371,11 @@ class ExamHistoryTile extends StatelessWidget {
                   ),
                   Expanded(
                     child: _SectionMiniBar(
-                      label: AppLocalizations.simHistoryReadBarLabel(
-                        entry.readPoints,
-                      ),
-                      progress: entry.readPoints /
-                          SimulationHistoryAnalytics.maxReadPoints,
+                      label: part2Label,
+                      progress: entry.part2MaxPoints > 0
+                          ? (entry.readPoints / entry.part2MaxPoints)
+                              .clamp(0.0, 1.0)
+                          : 0.0,
                       color: secondaryColor,
                       subTextColor: subTextColor,
                     ),

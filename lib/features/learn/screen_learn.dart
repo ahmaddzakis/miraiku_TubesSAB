@@ -1,11 +1,15 @@
 import 'dart:math';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../../core/game_manager.dart';
+import '../../core/localization/app_localizations.dart';
 import '../../core/theme/app_colors.dart';
 import '../../core/theme/app_spacing.dart';
 import '../../core/theme/app_text_styles.dart';
+import '../../core/widgets/app_badge.dart';
 import '../../core/widgets/app_button.dart';
+import '../../core/widgets/app_card.dart';
 import '../../core/widgets/app_snackbar.dart';
 import '../../widgets/path_node.dart';
 import 'widget_learn.dart';
@@ -114,8 +118,50 @@ class _LearnScreenState extends State<LearnScreen> {
     if (t.contains("basics 2")) return Icons.text_fields_rounded;
     if (t.contains("greetings")) return Icons.handshake_rounded;
     if (t.contains("numbers")) return Icons.format_list_numbered_rounded;
-    if (t.contains("quiz") || t.contains("exam") || t.contains("test") || t.contains("ujian")) return Icons.quiz_rounded;
+    if (t.contains("quiz") || t.contains("kuis") || t.contains("exam") || t.contains("test") || t.contains("ujian")) return Icons.quiz_rounded;
     return Icons.menu_book_rounded;
+  }
+
+  bool get _isDevUnlockAll => kDebugMode && GameManager.isDevSession;
+
+  NodeStatus _resolveNodeStatus({
+    required int stars,
+    required bool unlockedByProgress,
+    bool isTest = false,
+  }) {
+    final bool isCompleted = isTest ? stars >= 1 : stars >= 3;
+    if (isCompleted) return NodeStatus.completed;
+    if (unlockedByProgress || _isDevUnlockAll) return NodeStatus.current;
+    return NodeStatus.locked;
+  }
+
+  Widget _buildDevModeBanner(BuildContext context) {
+    final colorScheme = Theme.of(context).colorScheme;
+    final bool isDark = Theme.of(context).brightness == Brightness.dark;
+    final Color accent =
+        isDark ? AppColors.secondaryDark : AppColors.secondaryLight;
+
+    return AppCard(
+      padding: const EdgeInsets.all(AppSpacing.md),
+      borderColor: accent.withValues(alpha: 0.45),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          AppBadge(
+            label: AppLocalizations.devAllUnitsUnlockedBadge(),
+            icon: Icons.developer_mode_rounded,
+            color: accent,
+          ),
+          const SizedBox(height: AppSpacing.xs),
+          Text(
+            AppLocalizations.devAllUnitsUnlockedNote(),
+            style: AppTextStyles.bodyMedium.copyWith(
+              color: colorScheme.onSurfaceVariant,
+            ),
+          ),
+        ],
+      ),
+    );
   }
 
   @override
@@ -124,11 +170,13 @@ class _LearnScreenState extends State<LearnScreen> {
     final Color bgColor = Theme.of(context).scaffoldBackgroundColor;
     final Color borderColor = colorScheme.outline;
     final bool isDark = Theme.of(context).brightness == Brightness.dark;
+    final bool devUnlockAll = _isDevUnlockAll;
 
-    // Kunci Pembuka Unit 2 & 3 & 4
-    bool isUnit2Unlocked = widget.isUnit1Completed || _u1TestCompleted >= 1;
-    bool isUnit3Unlocked = _u2TestCompleted >= 1;
-    bool isUnit4Unlocked = _u3TestCompleted >= 1;
+    // Kunci Pembuka Unit 2 & 3 & 4 (Developer Quick Login di debug mode membuka semua unit)
+    bool isUnit2Unlocked =
+        devUnlockAll || widget.isUnit1Completed || _u1TestCompleted >= 1;
+    bool isUnit3Unlocked = devUnlockAll || _u2TestCompleted >= 1;
+    bool isUnit4Unlocked = devUnlockAll || _u3TestCompleted >= 1;
 
     return Scaffold(
       backgroundColor: bgColor,
@@ -146,6 +194,10 @@ class _LearnScreenState extends State<LearnScreen> {
               children: [
                 const SizedBox(height: 24),
                 const UnitHeaderCard(),
+                if (devUnlockAll) ...[
+                  const SizedBox(height: AppSpacing.md),
+                  _buildDevModeBanner(context),
+                ],
                 const SizedBox(height: 40),
 
                 _buildUnit1(borderColor),
@@ -181,34 +233,34 @@ class _LearnScreenState extends State<LearnScreen> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        _buildClickableNode(context, _t("Hiragana Basics 1", "Hiragana Dasar 1"), _u1Hira1Stars, _u1Hira1Stars >= 3 ? NodeStatus.completed : NodeStatus.current, 1, 'hiragana_1', () {
+        _buildClickableNode(context, _t("Hiragana Basics 1", "Hiragana Dasar 1"), _u1Hira1Stars, _resolveNodeStatus(stars: _u1Hira1Stars, unlockedByProgress: true), 1, 'hiragana_1', () {
           setState(() { if (_u1Hira1Stars < 3) { _u1Hira1Stars++; _saveStarProgress('u1_hira1_stars', _u1Hira1Stars); } });
         }),
         _buildVerticalConnector(borderColor, _u1Hira1Stars >= 3 && _u1Hira2Stars >= 3),
-        _buildClickableNode(context, _t("Hiragana Basics 2", "Hiragana Dasar 2"), _u1Hira2Stars, _u1Hira2Stars >= 3 ? NodeStatus.completed : (_u1Hira1Stars == 3 ? NodeStatus.current : NodeStatus.locked), 1, 'hiragana_2', () {
+        _buildClickableNode(context, _t("Hiragana Basics 2", "Hiragana Dasar 2"), _u1Hira2Stars, _resolveNodeStatus(stars: _u1Hira2Stars, unlockedByProgress: _u1Hira1Stars == 3), 1, 'hiragana_2', () {
           setState(() { if (_u1Hira2Stars < 3) { _u1Hira2Stars++; _saveStarProgress('u1_hira2_stars', _u1Hira2Stars); } });
         }),
         _buildVerticalConnector(borderColor, _u1Hira2Stars >= 3 && _u1Hira3Stars >= 3),
-        _buildClickableNode(context, _t("Hiragana Basics 3", "Hiragana Dasar 3"), _u1Hira3Stars, _u1Hira3Stars >= 3 ? NodeStatus.completed : (_u1Hira2Stars == 3 ? NodeStatus.current : NodeStatus.locked), 1, 'hiragana_3', () {
+        _buildClickableNode(context, _t("Hiragana Basics 3", "Hiragana Dasar 3"), _u1Hira3Stars, _resolveNodeStatus(stars: _u1Hira3Stars, unlockedByProgress: _u1Hira2Stars == 3), 1, 'hiragana_3', () {
           setState(() { if (_u1Hira3Stars < 3) { _u1Hira3Stars++; _saveStarProgress('u1_hira3_stars', _u1Hira3Stars); } });
         }),
         _buildVerticalConnector(borderColor, _u1Hira3Stars >= 3 && _u1Hira4Stars >= 3),
-        _buildClickableNode(context, _t("Hiragana Basics 4", "Hiragana Dasar 4"), _u1Hira4Stars, _u1Hira4Stars >= 3 ? NodeStatus.completed : (_u1Hira3Stars == 3 ? NodeStatus.current : NodeStatus.locked), 1, 'hiragana_4', () {
+        _buildClickableNode(context, _t("Hiragana Basics 4", "Hiragana Dasar 4"), _u1Hira4Stars, _resolveNodeStatus(stars: _u1Hira4Stars, unlockedByProgress: _u1Hira3Stars == 3), 1, 'hiragana_4', () {
           setState(() { if (_u1Hira4Stars < 3) { _u1Hira4Stars++; _saveStarProgress('u1_hira4_stars', _u1Hira4Stars); } });
         }),
         _buildVerticalConnector(borderColor, _u1Hira4Stars >= 3 && _u1GreetStars >= 3),
-        _buildClickableNode(context, _t("Daily Greetings", "Salam Sehari-hari"), _u1GreetStars, _u1GreetStars >= 3 ? NodeStatus.completed : (_u1Hira4Stars == 3 ? NodeStatus.current : NodeStatus.locked), 1, 'greetings', () {
+        _buildClickableNode(context, _t("Daily Greetings", "Salam Sehari-hari"), _u1GreetStars, _resolveNodeStatus(stars: _u1GreetStars, unlockedByProgress: _u1Hira4Stars == 3), 1, 'greetings', () {
           setState(() { if (_u1GreetStars < 3) { _u1GreetStars++; _saveStarProgress('u1_greet_stars', _u1GreetStars); } });
         }),
         _buildVerticalConnector(borderColor, _u1GreetStars >= 3 && _u1NumStars >= 3),
-        _buildClickableNode(context, _t("Numbers & Time", "Angka & Waktu"), _u1NumStars, _u1NumStars >= 3 ? NodeStatus.completed : (_u1GreetStars == 3 ? NodeStatus.current : NodeStatus.locked), 1, 'numbers', () {
+        _buildClickableNode(context, _t("Numbers & Time", "Angka & Waktu"), _u1NumStars, _resolveNodeStatus(stars: _u1NumStars, unlockedByProgress: _u1GreetStars == 3), 1, 'numbers', () {
           setState(() { if (_u1NumStars < 3) { _u1NumStars++; _saveStarProgress('u1_num_stars', _u1NumStars); } });
         }),
         _buildVerticalConnector(borderColor, _u1NumStars >= 3 && _u1TestCompleted >= 1),
 
         _buildClickableNode(
-          context, _t("Unit Test\n15 min", "Ujian Unit\n15 mnt"), 0,
-          _u1TestCompleted >= 1 ? NodeStatus.completed : (_u1NumStars == 3 ? NodeStatus.current : NodeStatus.locked),
+          context, AppLocalizations.unitQuizNodeLabel(), 0,
+          _resolveNodeStatus(stars: _u1TestCompleted, unlockedByProgress: _u1NumStars == 3, isTest: true),
           1, 'test', () {
           setState(() {
             if (_u1TestCompleted == 0) {
@@ -241,34 +293,34 @@ class _LearnScreenState extends State<LearnScreen> {
         ),
         const SizedBox(height: 40),
 
-        _buildClickableNode(context, _t("Katakana Basics 1", "Katakana Dasar 1"), _u2Kata1Stars, _u2Kata1Stars >= 3 ? NodeStatus.completed : (isUnit2Unlocked ? NodeStatus.current : NodeStatus.locked), 2, 'katakana_1', () {
+        _buildClickableNode(context, _t("Katakana Basics 1", "Katakana Dasar 1"), _u2Kata1Stars, _resolveNodeStatus(stars: _u2Kata1Stars, unlockedByProgress: isUnit2Unlocked), 2, 'katakana_1', () {
           setState(() { if (_u2Kata1Stars < 3) { _u2Kata1Stars++; _saveStarProgress('u2_kata1_stars', _u2Kata1Stars); } });
         }, hintEn: "Learn Katakana: A, I, U, E, O, KA, KI, KU, KE, KO, SA, SHI", hintId: "Pelajari Katakana: A, I, U, E, O, KA, KI, KU, KE, KO, SA, SHI"),
         _buildVerticalConnector(borderColor, _u2Kata1Stars >= 3 && _u2Kata2Stars >= 3),
-        _buildClickableNode(context, _t("Katakana Basics 2", "Katakana Dasar 2"), _u2Kata2Stars, _u2Kata2Stars >= 3 ? NodeStatus.completed : (_u2Kata1Stars >= 3 ? NodeStatus.current : NodeStatus.locked), 2, 'katakana_2', () {
+        _buildClickableNode(context, _t("Katakana Basics 2", "Katakana Dasar 2"), _u2Kata2Stars, _resolveNodeStatus(stars: _u2Kata2Stars, unlockedByProgress: _u2Kata1Stars >= 3), 2, 'katakana_2', () {
           setState(() { if (_u2Kata2Stars < 3) { _u2Kata2Stars++; _saveStarProgress('u2_kata2_stars', _u2Kata2Stars); } });
         }, hintEn: "Learn Katakana: SU, SE, SO, TA, CHI, TSU, TE, TO, NA, NI, NU, NE", hintId: "Pelajari Katakana: SU, SE, SO, TA, CHI, TSU, TE, TO, NA, NI, NU, NE"),
         _buildVerticalConnector(borderColor, _u2Kata2Stars >= 3 && _u2Kata3Stars >= 3),
-        _buildClickableNode(context, _t("Katakana Basics 3", "Katakana Dasar 3"), _u2Kata3Stars, _u2Kata3Stars >= 3 ? NodeStatus.completed : (_u2Kata2Stars >= 3 ? NodeStatus.current : NodeStatus.locked), 2, 'katakana_3', () {
+        _buildClickableNode(context, _t("Katakana Basics 3", "Katakana Dasar 3"), _u2Kata3Stars, _resolveNodeStatus(stars: _u2Kata3Stars, unlockedByProgress: _u2Kata2Stars >= 3), 2, 'katakana_3', () {
           setState(() { if (_u2Kata3Stars < 3) { _u2Kata3Stars++; _saveStarProgress('u2_kata3_stars', _u2Kata3Stars); } });
         }, hintEn: "Learn Katakana: NO, HA, HI, FU, HE, HO, MA, MI, MU, ME, MO, YA", hintId: "Pelajari Katakana: NO, HA, HI, FU, HE, HO, MA, MI, MU, ME, MO, YA"),
         _buildVerticalConnector(borderColor, _u2Kata3Stars >= 3 && _u2Kata4Stars >= 3),
-        _buildClickableNode(context, _t("Katakana Basics 4", "Katakana Dasar 4"), _u2Kata4Stars, _u2Kata4Stars >= 3 ? NodeStatus.completed : (_u2Kata3Stars >= 3 ? NodeStatus.current : NodeStatus.locked), 2, 'katakana_4', () {
+        _buildClickableNode(context, _t("Katakana Basics 4", "Katakana Dasar 4"), _u2Kata4Stars, _resolveNodeStatus(stars: _u2Kata4Stars, unlockedByProgress: _u2Kata3Stars >= 3), 2, 'katakana_4', () {
           setState(() { if (_u2Kata4Stars < 3) { _u2Kata4Stars++; _saveStarProgress('u2_kata4_stars', _u2Kata4Stars); } });
         }, hintEn: "Learn Katakana: YU, YO, RA, RI, RU, RE, RO, WA, WO, N, GA, PA", hintId: "Pelajari Katakana: YU, YO, RA, RI, RU, RE, RO, WA, WO, N, GA, PA"),
         _buildVerticalConnector(borderColor, _u2Kata4Stars >= 3 && _u2Words1Stars >= 3),
-        _buildClickableNode(context, _t("Katakana Words 1", "Kosakata Katakana 1"), _u2Words1Stars, _u2Words1Stars >= 3 ? NodeStatus.completed : (_u2Kata4Stars >= 3 ? NodeStatus.current : NodeStatus.locked), 2, 'katakana_words', () {
+        _buildClickableNode(context, _t("Katakana Words 1", "Kosakata Katakana 1"), _u2Words1Stars, _resolveNodeStatus(stars: _u2Words1Stars, unlockedByProgress: _u2Kata4Stars >= 3), 2, 'katakana_words', () {
           setState(() { if (_u2Words1Stars < 3) { _u2Words1Stars++; _saveStarProgress('u2_words1_stars', _u2Words1Stars); } });
         }, hintEn: "Common Katakana words: Camera, TV, Hotel, Bus, Toilet...", hintId: "Kata Katakana umum: Kamera, TV, Hotel, Bus, Toilet..."),
         _buildVerticalConnector(borderColor, _u2Words1Stars >= 3 && _u2Words2Stars >= 3),
-        _buildClickableNode(context, _t("Katakana Words 2", "Kosakata Katakana 2"), _u2Words2Stars, _u2Words2Stars >= 3 ? NodeStatus.completed : (_u2Words1Stars >= 3 ? NodeStatus.current : NodeStatus.locked), 2, 'loanwords', () {
+        _buildClickableNode(context, _t("Katakana Words 2", "Kosakata Katakana 2"), _u2Words2Stars, _resolveNodeStatus(stars: _u2Words2Stars, unlockedByProgress: _u2Words1Stars >= 3), 2, 'loanwords', () {
           setState(() { if (_u2Words2Stars < 3) { _u2Words2Stars++; _saveStarProgress('u2_words2_stars', _u2Words2Stars); } });
         }, hintEn: "More loanwords: Restaurant, Supermarket, Department Store, Pizza...", hintId: "Lebih banyak kata serapan: Restoran, Supermarket, Toserba, Pizza..."),
         _buildVerticalConnector(borderColor, _u2Words2Stars >= 3 && _u2TestCompleted >= 1),
 
         _buildClickableNode(
-          context, _t("Unit 2 Test\n15 min", "Ujian Unit 2\n15 mnt"), 0,
-          _u2TestCompleted >= 1 ? NodeStatus.completed : (_u2Words2Stars >= 3 ? NodeStatus.current : NodeStatus.locked),
+          context, AppLocalizations.unitQuizNodeLabel(), 0,
+          _resolveNodeStatus(stars: _u2TestCompleted, unlockedByProgress: _u2Words2Stars >= 3, isTest: true),
           2, 'test', () {
           setState(() {
             if (_u2TestCompleted == 0) {
@@ -300,22 +352,22 @@ class _LearnScreenState extends State<LearnScreen> {
         ),
         const SizedBox(height: 40),
 
-        _buildClickableNode(context, _t("Kanji Numbers", "Kanji Angka"), _u3NumStars, _u3NumStars >= 3 ? NodeStatus.completed : (isUnit3Unlocked ? NodeStatus.current : NodeStatus.locked), 3, 'kanji_numbers', () {
+        _buildClickableNode(context, _t("Kanji Numbers", "Kanji Angka"), _u3NumStars, _resolveNodeStatus(stars: _u3NumStars, unlockedByProgress: isUnit3Unlocked), 3, 'kanji_numbers', () {
           setState(() { if (_u3NumStars < 3) { _u3NumStars++; _saveStarProgress('u3_num_stars', _u3NumStars); } });
         }, hintEn: "Learn Kanji for numbers 1-10, 100, and 1000", hintId: "Pelajari Kanji untuk angka 1-10, 100, dan 1000"),
         _buildVerticalConnector(borderColor, _u3NumStars >= 3 && _u3NatureStars >= 3),
-        _buildClickableNode(context, _t("Nature & Elements", "Alam & Elemen"), _u3NatureStars, _u3NatureStars >= 3 ? NodeStatus.completed : (_u3NumStars >= 3 ? NodeStatus.current : NodeStatus.locked), 3, 'kanji_nature', () {
+        _buildClickableNode(context, _t("Nature & Elements", "Alam & Elemen"), _u3NatureStars, _resolveNodeStatus(stars: _u3NatureStars, unlockedByProgress: _u3NumStars >= 3), 3, 'kanji_nature', () {
           setState(() { if (_u3NatureStars < 3) { _u3NatureStars++; _saveStarProgress('u3_nature_stars', _u3NatureStars); } });
         }, hintEn: "Kanji for Sun, Moon, Fire, Water, Wood, Gold, Earth, Mountain, River...", hintId: "Kanji untuk Matahari, Bulan, Api, Air, Kayu, Logam, Tanah, Gunung, Sungai..."),
         _buildVerticalConnector(borderColor, _u3NatureStars >= 3 && _u3PeopleStars >= 3),
-        _buildClickableNode(context, _t("People & Directions", "Orang & Arah"), _u3PeopleStars, _u3PeopleStars >= 3 ? NodeStatus.completed : (_u3NatureStars >= 3 ? NodeStatus.current : NodeStatus.locked), 3, 'kanji_people', () {
+        _buildClickableNode(context, _t("People & Directions", "Orang & Arah"), _u3PeopleStars, _resolveNodeStatus(stars: _u3PeopleStars, unlockedByProgress: _u3NatureStars >= 3), 3, 'kanji_people', () {
           setState(() { if (_u3PeopleStars < 3) { _u3PeopleStars++; _saveStarProgress('u3_people_stars', _u3PeopleStars); } });
         }, hintEn: "Kanji for Person, Child, Woman, Man, Eye, Mouth, Ear, Hand, Foot...", hintId: "Kanji untuk Orang, Anak, Wanita, Pria, Mata, Mulut, Telinga, Tangan, Kaki..."),
         _buildVerticalConnector(borderColor, _u3PeopleStars >= 3 && _u3TestCompleted >= 1),
 
         _buildClickableNode(
-          context, _t("Unit 3 Test\n15 min", "Ujian Unit 3\n15 mnt"), 0,
-          _u3TestCompleted >= 1 ? NodeStatus.completed : (_u3PeopleStars >= 3 ? NodeStatus.current : NodeStatus.locked),
+          context, AppLocalizations.unitQuizNodeLabel(), 0,
+          _resolveNodeStatus(stars: _u3TestCompleted, unlockedByProgress: _u3PeopleStars >= 3, isTest: true),
           3, 'test', () {
           setState(() {
             if (_u3TestCompleted == 0) {
@@ -347,26 +399,26 @@ class _LearnScreenState extends State<LearnScreen> {
         ),
         const SizedBox(height: 40),
 
-        _buildClickableNode(context, _t("Basic Particles", "Partikel Dasar"), _u4ParticlesStars, _u4ParticlesStars >= 3 ? NodeStatus.completed : (isUnit4Unlocked ? NodeStatus.current : NodeStatus.locked), 4, 'grammar_particles', () {
+        _buildClickableNode(context, _t("Basic Particles", "Partikel Dasar"), _u4ParticlesStars, _resolveNodeStatus(stars: _u4ParticlesStars, unlockedByProgress: isUnit4Unlocked), 4, 'grammar_particles', () {
           setState(() { if (_u4ParticlesStars < 3) { _u4ParticlesStars++; _saveStarProgress('u4_particles_stars', _u4ParticlesStars); } });
         }, hintEn: "Master essential particles: wa, wo, mo, ni, he, de, to, no, ga...", hintId: "Kuasai partikel penting: wa, wo, mo, ni, he, de, to, no, ga..."),
         _buildVerticalConnector(borderColor, _u4ParticlesStars >= 3 && _u4Verbs1Stars >= 3),
-        _buildClickableNode(context, _t("Verb Basics 1", "Kata Kerja 1"), _u4Verbs1Stars, _u4Verbs1Stars >= 3 ? NodeStatus.completed : (_u4ParticlesStars == 3 ? NodeStatus.current : NodeStatus.locked), 4, 'grammar_verbs_1', () {
+        _buildClickableNode(context, _t("Verb Basics 1", "Kata Kerja 1"), _u4Verbs1Stars, _resolveNodeStatus(stars: _u4Verbs1Stars, unlockedByProgress: _u4ParticlesStars == 3), 4, 'grammar_verbs_1', () {
           setState(() { if (_u4Verbs1Stars < 3) { _u4Verbs1Stars++; _saveStarProgress('u4_verbs1_stars', _u4Verbs1Stars); } });
         }, hintEn: "Common verbs: taberu, nomu, iku, kuru, suru, kau, wakaru...", hintId: "Kata kerja umum: taberu, nomu, iku, kuru, suru, kau, wakaru..."),
         _buildVerticalConnector(borderColor, _u4Verbs1Stars >= 3 && _u4Verbs2Stars >= 3),
-        _buildClickableNode(context, _t("Verb Basics 2", "Kata Kerja 2"), _u4Verbs2Stars, _u4Verbs2Stars >= 3 ? NodeStatus.completed : (_u4Verbs1Stars == 3 ? NodeStatus.current : NodeStatus.locked), 4, 'grammar_verbs_2', () {
+        _buildClickableNode(context, _t("Verb Basics 2", "Kata Kerja 2"), _u4Verbs2Stars, _resolveNodeStatus(stars: _u4Verbs2Stars, unlockedByProgress: _u4Verbs1Stars == 3), 4, 'grammar_verbs_2', () {
           setState(() { if (_u4Verbs2Stars < 3) { _u4Verbs2Stars++; _saveStarProgress('u4_verbs2_stars', _u4Verbs2Stars); } });
         }, hintEn: "More verbs: miru, kiku, kaku, yomu, oyogu, matsu, kaeru...", hintId: "Lebih banyak kata kerja: miru, kiku, kaku, yomu, oyogu, matsu, kaeru..."),
         _buildVerticalConnector(borderColor, _u4Verbs2Stars >= 3 && _u4AdjectivesStars >= 3),
-        _buildClickableNode(context, _t("Adjectives", "Kata Sifat"), _u4AdjectivesStars, _u4AdjectivesStars >= 3 ? NodeStatus.completed : (_u4Verbs2Stars == 3 ? NodeStatus.current : NodeStatus.locked), 4, 'grammar_adjectives', () {
+        _buildClickableNode(context, _t("Adjectives", "Kata Sifat"), _u4AdjectivesStars, _resolveNodeStatus(stars: _u4AdjectivesStars, unlockedByProgress: _u4Verbs2Stars == 3), 4, 'grammar_adjectives', () {
           setState(() { if (_u4AdjectivesStars < 3) { _u4AdjectivesStars++; _saveStarProgress('u4_adjectives_stars', _u4AdjectivesStars); } });
         }, hintEn: "Common adjectives: oishii, takai, yasui, ookii, chiisai, ii, warui...", hintId: "Kata sifat umum: oishii, takai, yasui, ookii, chiisai, ii, warui..."),
         _buildVerticalConnector(borderColor, _u4AdjectivesStars >= 3 && _u4TestCompleted >= 1),
 
         _buildClickableNode(
-          context, _t("Unit 4 Test\n15 min", "Ujian Unit 4\n15 mnt"), 0,
-          _u4TestCompleted >= 1 ? NodeStatus.completed : (_u4AdjectivesStars == 3 ? NodeStatus.current : NodeStatus.locked),
+          context, AppLocalizations.unitQuizNodeLabel(), 0,
+          _resolveNodeStatus(stars: _u4TestCompleted, unlockedByProgress: _u4AdjectivesStars == 3, isTest: true),
           4, 'test', () {
           setState(() {
             if (_u4TestCompleted == 0) {
@@ -398,7 +450,11 @@ class _LearnScreenState extends State<LearnScreen> {
   }
 
   Widget _buildClickableNode(BuildContext context, String title, int stars, NodeStatus status, int unit, String diff, VoidCallback onSuccess, {String? hintEn, String? hintId}) {
-    final bool isTestNode = title.toLowerCase().contains('test') || title.toLowerCase().contains('ujian');
+    final bool isTestNode = diff == 'test' ||
+        title.toLowerCase().contains('test') ||
+        title.toLowerCase().contains('ujian') ||
+        title.toLowerCase().contains('quiz') ||
+        title.toLowerCase().contains('kuis');
 
     return ValueListenableBuilder<int>(
       valueListenable: globalHearts,
@@ -411,11 +467,13 @@ class _LearnScreenState extends State<LearnScreen> {
             _showMotivationalPopup(
               context: context,
               title: title,
-              onStart: () {
+              allowDevStarPicker: _isDevUnlockAll && !isTestNode,
+              initialStarTier: stars.clamp(0, 2),
+              onStart: (selectedStarTier) {
                 Navigator.push(context, MaterialPageRoute(builder: (context) => ExerciseScreen(
                   unit: unit, 
                   difficulty: diff, 
-                  currentStars: stars, 
+                  currentStars: selectedStarTier, 
                   currentHearts: currentHearts, 
                   onQuizPassed: onSuccess,
                   isReplay: status == NodeStatus.completed,
@@ -435,11 +493,13 @@ class _LearnScreenState extends State<LearnScreen> {
               _showMotivationalPopup(
                 context: context,
                 title: title,
-                onStart: () {
+                allowDevStarPicker: false,
+                initialStarTier: selectedStarIndex,
+                onStart: (selectedStarTier) {
                   Navigator.push(context, MaterialPageRoute(builder: (context) => ExerciseScreen(
                     unit: unit, 
                     difficulty: diff, 
-                    currentStars: selectedStarIndex,
+                    currentStars: selectedStarTier,
                     currentHearts: currentHearts,
                     onQuizPassed: onSuccess,
                     isReplay: true,
@@ -457,78 +517,179 @@ class _LearnScreenState extends State<LearnScreen> {
   void _showMotivationalPopup({
     required BuildContext context,
     required String title,
-    required VoidCallback onStart,
+    required ValueChanged<int> onStart,
+    bool allowDevStarPicker = false,
+    int initialStarTier = 0,
   }) {
     final bool isId = globalLanguage.value == 'id';
     final List<String> messages =
         isId ? _motivationalMessagesId : _motivationalMessagesEn;
     final String randomMessage = messages[Random().nextInt(messages.length)];
     final colorScheme = Theme.of(context).colorScheme;
+    final bool isDark = Theme.of(context).brightness == Brightness.dark;
+    int selectedStarTier = initialStarTier.clamp(0, 2);
 
     showDialog(
       context: context,
-      builder: (context) => AlertDialog(
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(AppSpacing.radiusXl),
-        ),
-        backgroundColor: colorScheme.surface,
-        title: Column(
-          children: [
-            Icon(
-              Icons.auto_awesome_rounded,
-              color: colorScheme.primary,
-              size: 48,
-            ),
-            const SizedBox(height: AppSpacing.lg),
-            Text(
-              title,
-              style: AppTextStyles.titleLarge.copyWith(
-                fontWeight: FontWeight.w900,
-                color: colorScheme.onSurface,
-              ),
-              textAlign: TextAlign.center,
-            ),
-          ],
-        ),
-        content: Text(
-          randomMessage,
-          textAlign: TextAlign.center,
-          style: AppTextStyles.bodyLarge.copyWith(
-            color: colorScheme.onSurfaceVariant,
+      builder: (context) => StatefulBuilder(
+        builder: (context, setDialogState) => AlertDialog(
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(AppSpacing.radiusXl),
           ),
-        ),
-        actionsPadding: const EdgeInsets.fromLTRB(
-          AppSpacing.xl,
-          0,
-          AppSpacing.xl,
-          AppSpacing.xxl,
-        ),
-        actions: [
-          Row(
+          backgroundColor: colorScheme.surface,
+          title: Column(
             children: [
-              Expanded(
-                child: AppButton(
-                  label: _t('CANCEL', 'BATAL'),
-                  variant: AppButtonVariant.text,
-                  height: 48,
-                  onPressed: () => Navigator.pop(context),
-                ),
+              Icon(
+                Icons.auto_awesome_rounded,
+                color: colorScheme.primary,
+                size: 48,
               ),
-              const SizedBox(width: AppSpacing.md),
-              Expanded(
-                child: AppButton(
-                  label: _t('START', 'MULAI'),
-                  height: 48,
-                  borderRadius: AppSpacing.radiusMd,
-                  onPressed: () {
-                    Navigator.pop(context);
-                    onStart();
-                  },
+              const SizedBox(height: AppSpacing.lg),
+              Text(
+                title,
+                style: AppTextStyles.titleLarge.copyWith(
+                  fontWeight: FontWeight.w900,
+                  color: colorScheme.onSurface,
                 ),
+                textAlign: TextAlign.center,
               ),
             ],
           ),
-        ],
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text(
+                randomMessage,
+                textAlign: TextAlign.center,
+                style: AppTextStyles.bodyLarge.copyWith(
+                  color: colorScheme.onSurfaceVariant,
+                ),
+              ),
+              if (allowDevStarPicker) ...[
+                const SizedBox(height: AppSpacing.lg),
+                Text(
+                  AppLocalizations.devSelectStarHint(),
+                  style: AppTextStyles.labelSmall.copyWith(
+                    color: colorScheme.onSurfaceVariant,
+                    fontWeight: FontWeight.w800,
+                  ),
+                ),
+                const SizedBox(height: AppSpacing.xs),
+                Row(
+                  children: List.generate(3, (tierIndex) {
+                    final bool isSelected = selectedStarTier == tierIndex;
+                    final Color activeFill = isDark
+                        ? AppColors.primaryDark
+                        : AppColors.primaryLight;
+                    final Color activeText = isDark
+                        ? AppColors.onPrimaryDark
+                        : AppColors.onPrimaryLight;
+                    return Expanded(
+                      child: Padding(
+                        padding: EdgeInsets.only(
+                          right: tierIndex < 2 ? AppSpacing.xs : 0,
+                        ),
+                        child: Semantics(
+                          button: true,
+                          selected: isSelected,
+                          label: AppLocalizations.devStarChipLabel(tierIndex + 1),
+                          child: InkWell(
+                            borderRadius: BorderRadius.circular(AppSpacing.radiusMd),
+                            onTap: () {
+                              setDialogState(() {
+                                selectedStarTier = tierIndex;
+                              });
+                            },
+                            child: ConstrainedBox(
+                              constraints: const BoxConstraints(minHeight: 48),
+                              child: Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: AppSpacing.xs,
+                                  vertical: AppSpacing.xs,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: isSelected
+                                      ? activeFill
+                                      : colorScheme.surfaceContainerHighest,
+                                  borderRadius: BorderRadius.circular(
+                                    AppSpacing.radiusMd,
+                                  ),
+                                  border: Border.all(
+                                    color: isSelected
+                                        ? activeFill
+                                        : colorScheme.outlineVariant,
+                                    width: 1.5,
+                                  ),
+                                ),
+                                child: Column(
+                                  mainAxisAlignment: MainAxisAlignment.center,
+                                  children: [
+                                    Icon(
+                                      Icons.star_rounded,
+                                      size: 16,
+                                      color: isSelected
+                                          ? activeText
+                                          : AppColors.starGold,
+                                    ),
+                                    Text(
+                                      AppLocalizations.devStarChipLabel(
+                                        tierIndex + 1,
+                                      ),
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: AppTextStyles.labelSmall.copyWith(
+                                        color: isSelected
+                                            ? activeText
+                                            : colorScheme.onSurface,
+                                        fontWeight: FontWeight.w800,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    );
+                  }),
+                ),
+              ],
+            ],
+          ),
+          actionsPadding: const EdgeInsets.fromLTRB(
+            AppSpacing.xl,
+            0,
+            AppSpacing.xl,
+            AppSpacing.xxl,
+          ),
+          actions: [
+            Row(
+              children: [
+                Expanded(
+                  child: AppButton(
+                    label: _t('CANCEL', 'BATAL'),
+                    variant: AppButtonVariant.text,
+                    height: 48,
+                    onPressed: () => Navigator.pop(context),
+                  ),
+                ),
+                const SizedBox(width: AppSpacing.md),
+                Expanded(
+                  child: AppButton(
+                    label: _t('START', 'MULAI'),
+                    height: 48,
+                    borderRadius: AppSpacing.radiusMd,
+                    onPressed: () {
+                      Navigator.pop(context);
+                      onStart(selectedStarTier);
+                    },
+                  ),
+                ),
+              ],
+            ),
+          ],
+        ),
       ),
     );
   }
@@ -587,7 +748,7 @@ class _LearnScreenState extends State<LearnScreen> {
                 mainAxisSize: MainAxisSize.min,
                 children: [
                   const Icon(
-                    Icons.flash_on,
+                    Icons.bolt_rounded,
                     color: AppColors.streakFlame,
                     size: 18,
                   ),

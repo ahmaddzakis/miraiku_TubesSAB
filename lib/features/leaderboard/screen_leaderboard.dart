@@ -7,6 +7,7 @@ import '../../core/theme/app_spacing.dart';
 import '../../core/theme/app_text_styles.dart';
 import '../../core/widgets/app_button.dart';
 import '../../core/widgets/app_snackbar.dart';
+import '../../core/widgets/user_avatar.dart';
 
 class LeaderboardScreen extends StatefulWidget {
   const LeaderboardScreen({super.key});
@@ -39,10 +40,19 @@ class _LeaderboardScreenState extends State<LeaderboardScreen> {
     });
 
     try {
-      final response = await _supabase
-          .from('profiles')
-          .select('id, display_name, avatar_url, gm_xp, gm_streak')
-          .limit(20);
+      dynamic response;
+      try {
+        response = await _supabase
+            .from('profiles')
+            .select('id, display_name, avatar_id, gm_xp, gm_streak')
+            .limit(20);
+      } on PostgrestException {
+        // Fallback if avatar_id migration has not been applied to DB yet
+        response = await _supabase
+            .from('profiles')
+            .select('id, display_name, gm_xp, gm_streak')
+            .limit(20);
+      }
 
       if (mounted) {
         setState(() {
@@ -70,8 +80,10 @@ class _LeaderboardScreenState extends State<LeaderboardScreen> {
           if (_currentUserData == null && _currentUserId != null) {
             _currentUserData = {
               'id': _currentUserId,
-              'display_name': 'Kamu',
-              'avatar_url': globalAvatarUrl.value,
+              'display_name': globalDisplayName.value.isNotEmpty
+                  ? globalDisplayName.value
+                  : 'Kamu',
+              'avatar_id': globalAvatarId.value,
               'gm_xp': globalXP.value,
               'gm_streak': globalStreak.value,
             };
@@ -400,7 +412,10 @@ class _LeaderboardScreenState extends State<LeaderboardScreen> {
     Color color,
     bool isDark,
   ) {
-    final String? avatarUrl = user['avatar_url'] as String?;
+    final bool isCurrentUser = user['id'] == _currentUserId;
+    final String? avatarId = user.containsKey('avatar_id')
+        ? (user['avatar_id'] as String?)
+        : (isCurrentUser ? globalAvatarId.value : null);
     final String displayName =
         (user['display_name'] as String?) ?? 'Pelajar Anonim';
     final int xp = (user['gm_xp'] as num?)?.toInt() ?? 0;
@@ -422,20 +437,16 @@ class _LeaderboardScreenState extends State<LeaderboardScreen> {
         const SizedBox(height: AppSpacing.xs),
         Stack(
           alignment: Alignment.topCenter,
+          clipBehavior: Clip.none,
           children: [
-            Container(
-              padding: const EdgeInsets.all(4),
-              decoration: BoxDecoration(
-                shape: BoxShape.circle,
-                border: Border.all(color: color, width: 3),
-              ),
-              child: CircleAvatar(
-                radius: rank == 1 ? 40 : 30,
-                backgroundImage: (avatarUrl != null && avatarUrl.isNotEmpty)
-                    ? NetworkImage(avatarUrl)
-                    : const AssetImage('assets/images/profileDefault.png')
-                        as ImageProvider,
-              ),
+            UserAvatar(
+              avatarId: avatarId,
+              displayName: displayName,
+              isDark: isDark,
+              size: rank == 1 ? 88 : 68,
+              borderColor: color,
+              borderWidth: 3,
+              innerPadding: 4,
             ),
             if (rank == 1)
               const Positioned(
@@ -499,7 +510,9 @@ class _LeaderboardScreenState extends State<LeaderboardScreen> {
     bool isDark,
     Color accentColor,
   ) {
-    final String? avatarUrl = user['avatar_url'] as String?;
+    final String? avatarId = user.containsKey('avatar_id')
+        ? (user['avatar_id'] as String?)
+        : (isMe ? globalAvatarId.value : null);
     final String displayName =
         (user['display_name'] as String?) ?? 'Pelajar Anonim';
     final int xp = (user['gm_xp'] as num?)?.toInt() ?? 0;
@@ -533,12 +546,15 @@ class _LeaderboardScreenState extends State<LeaderboardScreen> {
             ),
           ),
           const SizedBox(width: AppSpacing.sm),
-          CircleAvatar(
-            radius: 20,
-            backgroundImage: (avatarUrl != null && avatarUrl.isNotEmpty)
-                ? NetworkImage(avatarUrl)
-                : const AssetImage('assets/images/profileDefault.png')
-                    as ImageProvider,
+          UserAvatar(
+            avatarId: avatarId,
+            displayName: displayName,
+            isDark: isDark,
+            size: 40,
+            showBorder: isMe,
+            borderColor: accentColor,
+            borderWidth: 2,
+            innerPadding: 2,
           ),
           const SizedBox(width: AppSpacing.md),
           Expanded(
@@ -592,7 +608,12 @@ class _LeaderboardScreenState extends State<LeaderboardScreen> {
   }
 
   Widget _buildStickyUserBanner(bool isDark) {
-    final String? avatarUrl = _currentUserData?['avatar_url'] as String?;
+    final String? avatarId = _currentUserData != null &&
+            _currentUserData!.containsKey('avatar_id')
+        ? (_currentUserData!['avatar_id'] as String?)
+        : globalAvatarId.value;
+    final String displayName =
+        (_currentUserData?['display_name'] as String?) ?? 'Kamu';
     final String rankText = _currentUserRank > 0 ? "#$_currentUserRank" : "#-";
     final Color bannerColor =
         isDark ? AppColors.bannerPrimaryDark : AppColors.primaryLight;
@@ -620,18 +641,21 @@ class _LeaderboardScreenState extends State<LeaderboardScreen> {
             ),
           ),
           const SizedBox(width: AppSpacing.md),
-          CircleAvatar(
-            radius: 20,
-            backgroundImage: (avatarUrl != null && avatarUrl.isNotEmpty)
-                ? NetworkImage(avatarUrl)
-                : const AssetImage('assets/images/profileDefault.png')
-                    as ImageProvider,
-            backgroundColor: Colors.white24,
+          UserAvatar(
+            avatarId: avatarId,
+            displayName: displayName,
+            isDark: isDark,
+            size: 40,
+            borderColor: Colors.white.withValues(alpha: 0.7),
+            borderWidth: 2,
+            innerPadding: 2,
+            backgroundColor: Colors.white.withValues(alpha: 0.2),
+            initialsColor: Colors.white,
           ),
           const SizedBox(width: AppSpacing.sm),
           Expanded(
             child: Text(
-              (_currentUserData?['display_name'] as String?) ?? 'Kamu',
+              displayName,
               style: AppTextStyles.titleMedium.copyWith(
                 color: Colors.white,
                 fontWeight: FontWeight.w900,

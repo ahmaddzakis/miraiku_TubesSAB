@@ -38,7 +38,7 @@ class _WelcomeScreenState extends State<WelcomeScreen> {
       "subtitle_en":
           "Master Hiragana, Katakana, and Kanji with interactive and fun learning modules.",
       "subtitle_id":
-          "Kuasai Hiragana, Katakana, dan Kanji dengan modul pembelajaran yang interaktif dan menyenangkan.",
+          "Kuasai Hiragana, Katakana, dan Kanji dengan pembelajaran interaktif.",
       "image": "assets/images/belajar.png",
     },
     {
